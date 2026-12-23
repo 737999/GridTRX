@@ -109,12 +109,18 @@
       <p>This is the folder where your client files live. Each client gets their own subfolder with a <code>books.db</code> file inside it.</p>
       <form method="post" action="/library/set-path" class="path-form">
         <input type="text" name="library_path" value="{{ library_path }}" 
-               placeholder="e.g. B:\Box\Clients  or  C:\Users\YourName\Documents\Clients">
+               placeholder="e.g. ~/GridTRX-Books  or  C:\Users\YourName\Documents\GridTRX-Books">
         <button type="submit" class="btn btn-primary">Set Path</button>
       </form>
+      <div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+        <form method="post" action="/library/demo" style="display:inline">
+          <button type="submit" class="btn">Try Demo Books</button>
+        </form>
+        <span style="font-size:12px;color:var(--muted)">Opens a sample company with live statements and invoices in one click.</span>
+      </div>
       <form method="post" action="/library/set-user" class="path-form" style="margin-top:8px">
         <input type="text" name="operator_name" value="{{ operator_name }}"
-               placeholder="Your name (e.g. Cam Ware) — this install signs working papers with your initials">
+               placeholder="Your name (e.g. Jane Doe) — this install signs working papers with your initials">
         <button type="submit" class="btn">Set User</button>
         {% if operator_initials %}<span style="font-size:11px;color:var(--muted);margin-left:6px">signs as <b>{{ operator_initials }}</b></span>{% endif %}
       </form>
@@ -156,22 +162,58 @@
       {% endif %}
       
       <!-- New Client -->
-      <form method="post" action="/library/new-client" class="new-form">
-        <input type="text" name="client_name" placeholder="Client legal name — e.g. Meridian Cabinets Ltd">
-        <input type="text" name="fiscal_year" placeholder="Fiscal year (YYYY)" style="flex:0 0 130px"
-               maxlength="4" inputmode="numeric" autocomplete="off">
-        <button type="submit" class="btn btn-primary">+ Create</button>
-        <a href="/clone" class="btn" style="margin-left:4px">Clone Existing</a>
+      <form method="post" action="/library/new-client" style="margin-top:14px;padding:12px;background:var(--surface);border:1px solid var(--border);border-radius:4px">
+        <div class="new-form" style="margin-top:0">
+          <input type="text" name="client_name" placeholder="Client legal name — e.g. Acme Advisory Inc">
+          <input type="text" name="fiscal_year" placeholder="Fiscal year (YYYY)" style="flex:0 0 130px"
+                 maxlength="4" inputmode="numeric" autocomplete="off">
+          <select name="tax_preset" id="taxPreset" onchange="document.getElementById('customTaxRow').style.display=this.value==='custom'?'flex':'none'"
+                  style="flex:0 0 155px;padding:8px 8px;border:1px solid var(--border);border-radius:3px;font-size:13px;background:var(--surface)">
+            <option value="none">No Sales Tax / US</option>
+            <option value="custom">Custom Tax Rate…</option>
+            <option value="canada">Canada (GST/HST)</option>
+          </select>
+          <button type="submit" class="btn btn-primary">+ Create</button>
+        </div>
+        <div id="customTaxRow" class="new-form" style="display:none;margin-top:8px">
+          <input type="text" name="tax_code" placeholder="Code (e.g. TX)" style="flex:0 0 100px;text-transform:uppercase">
+          <input type="text" name="tax_rate" placeholder="Rate % (e.g. 8.25)" style="flex:0 0 130px">
+          <input type="text" name="tax_account" placeholder="Account shorthand (e.g. SALES.TAX)">
+          <input type="text" name="tax_desc" placeholder="Label (optional)">
+        </div>
+        <div style="margin-top:8px;display:flex;gap:6px">
+          <a href="/clone" class="btn" style="padding:5px 10px;font-size:12px">Clone Existing</a>
+        </div>
       </form>
     </div>
+    {% endif %}
+
+    {% if ai_setup %}
+    <details class="section" style="margin-top:16px;padding:12px 14px;background:var(--surface);border:1px solid var(--border);border-radius:4px">
+      <summary style="cursor:pointer;font-weight:600;font-size:14px">Connect Your AI (Claude Desktop / MCP) — 1-Click Copy</summary>
+      <p style="margin-top:8px">Paste this into your AI client's MCP config, then say <code>{{ ai_setup.prompt }}</code></p>
+      <pre id="aiCfgLib" style="background:#f7fafc;border:1px solid var(--border);padding:10px;border-radius:3px;font-family:var(--mono);font-size:12px;overflow-x:auto">{{ ai_setup.config_json }}</pre>
+      <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
+        <button type="button" class="btn btn-primary" onclick="copyText('aiCfgLib', this)">Copy MCP Config</button>
+        <button type="button" class="btn" onclick="copyPlain({{ ai_setup.prompt|tojson|forceescape }}, this)">Copy Prompt</button>
+      </div>
+    </details>
+    <script>
+      function copyText(id, btn) { copyPlain(document.getElementById(id).textContent, btn); }
+      function copyPlain(txt, btn) {
+        const done = () => { const o = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => btn.textContent = o, 1400); };
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done);
+        else { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); done(); }
+      }
+    </script>
     {% endif %}
     
     <div class="hint">
       <strong>How this works:</strong><br>
-      • Set the path above to a folder (like your Box Drive).<br>
+      • Set the path above to a local folder where your client books live.<br>
       • Each client is a subfolder. Inside it is one file: <code>books.db</code>.<br>
-      • That's the whole thing. Box syncs it. Copy the folder to back up.<br>
-      • There are no other files, no hidden data, no proprietary formats.
+      • Keep your live books on local disk; sync the <code>backups/</code> and <code>invoices/</code> folders to cloud drive.<br>
+      • There are no proprietary formats — just standard SQLite, CSV, JSON, and PDF.
     </div>
   </div>
 </body>

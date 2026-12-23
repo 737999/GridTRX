@@ -535,7 +535,7 @@ function confirmRemove(row) {
   row.innerHTML = '';
   const box = document.createElement('span');
   box.className = 'conf';
-  box.innerHTML = 'Remove <b>' + ref + '</b> from the index? The file itself is not touched. ';
+  box.innerHTML = 'Remove <b>' + esc(ref) + '</b> from the index? The file itself is not touched. ';
   const yes = document.createElement('a'); yes.textContent = 'Remove';
   yes.style.color = 'var(--neg)';
   yes.onclick = () => send(`/api/workpaper/${row.dataset.id}/delete`, {});

@@ -105,6 +105,32 @@
 
   .bf-row td { background:var(--surface-raised); border-bottom:2px solid var(--border); }
 
+  /* v188 — pinned balances: Excel's comment cell. Outline = ties or not; the
+     corner flag opens the note. Colour here is meaning, like the red pencil. */
+  .L td.pin { position:relative; outline:2px solid; outline-offset:-2px; }
+  .L td.pin-ok { outline-color:#3c8a3c; }
+  .L td.pin-off { outline-color:#c0392b; color:#c0392b; }
+  .pin-flag { position:absolute; top:0; right:0; width:0; height:0; cursor:pointer;
+    border-left:7px solid transparent; border-top:7px solid #3c8a3c; }
+  td.pin-off .pin-flag { border-top-color:#c0392b; }
+  html.dark .L td.pin-ok { outline-color:#5fae5f; }
+  html.dark .L td.pin-off { outline-color:#e06050; color:#e06050; }
+  html.dark .pin-flag { border-top-color:#5fae5f; }
+  html.dark td.pin-off .pin-flag { border-top-color:#e06050; }
+  .pinstrip { display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:3px 8px;
+    margin-bottom:2px; font-size:12px; border:1px solid var(--border-light); border-radius:3px;
+    background:var(--surface-raised); }
+  .pinstrip .off { color:#c0392b; font-weight:600; }
+  html.dark .pinstrip .off { color:#e06050; }
+  #pinBox { display:none; position:fixed; z-index:300; width:300px; background:var(--surface);
+    border:1px solid var(--border); border-radius:4px; box-shadow:0 4px 16px rgba(0,0,0,.25);
+    font-size:12px; padding:10px 12px; }
+  #pinBox input, #pinBox textarea { width:100%; box-sizing:border-box; font-family:var(--mono);
+    font-size:12px; padding:3px 5px; border:1px solid var(--border); border-radius:2px;
+    background:var(--surface); color:var(--text); }
+  #pinBox input { text-align:right; }
+  #pinBox label { display:block; margin:6px 0 2px; color:var(--muted); font-size:11px; }
+
   .es { font-size:11px; color:var(--muted); padding:2px 6px; display:flex; justify-content:space-between; }
   .es .ok { color:var(--pos); font-weight:600; }
   .es .err { color:var(--neg); font-weight:600; }
@@ -175,6 +201,8 @@
     onclick="setNextRef()">Ref# {{ account.next_ref if account.next_ref else 'off' }}</button>
   <button class="btn btn-sm" title="Lead-sheet code for this account (working-paper grouping, e.g. A, B-1, E-1). Blank = none."
     onclick="setLeadsheet()">LS {{ account.leadsheet or '—' }}</button>
+  <button class="btn btn-sm gifi-cell" data-aid="{{ account.id }}" data-code="{{ account.gifi_code or '' }}" data-prefix="GIFI "
+    title="GIFI code: the T2 line this account files on. Click to pick it from the CRA list.">GIFI {{ account.gifi_code or '—' }}</button>
   {% endif %}
   <a href="/reconcile/{{ account.id }}{% if parent_report %}?from_report={{ parent_report.id }}{% endif %}" class="btn btn-sm">Reconcile</a>
   <button class="btn btn-sm" onclick="printLedger()">Print</button>
@@ -202,6 +230,22 @@
     <span style="color:var(--muted);">Showing from <b style="font-family:var(--mono)">{{ date_from }}</b></span>
   </div>
   <a href="?all=1{% if parent_report %}&amp;from_report={{ parent_report.id }}{% endif %}" class="btn btn-sm" style="font-size:11px;">Show All</a>
+</div>
+{% endif %}
+
+{% if (pins or pins_gone) and not aje_view and sort_by != 'description' %}
+{#- v188 — pins tell you off screen too: how many, how many are off, a jump to each. -#}
+<div class="pinstrip">
+  <span>📌 {{ pins|length + pins_gone|length }} pin{{ 's' if (pins|length + pins_gone|length) != 1 }}{% if pins_off %}, <span class="off">{{ pins_off|length }} off</span>{% else %}, all tie{% endif %}</span>
+  {% for p in pins_off %}
+  {% if p.status == 'gone' %}
+  <span class="off">{{ p.date }} {{ p.description[:30] }}: pinned line deleted
+    <a href="#" onclick="unpinGone({{ p.id }});return false" style="color:var(--accent)">remove</a></span>
+  {% else %}
+  <a href="?from={{ p.date }}{% if parent_report %}&amp;from_report={{ parent_report.id }}{% endif %}#pin-{{ p.line_id }}"
+     class="off" style="text-decoration:none" title="Go to it">{{ p.date }} off {{ p.diff|money }} ›</a>
+  {% endif %}
+  {% endfor %}
 </div>
 {% endif %}
 
@@ -325,7 +369,9 @@
       <td {% if aje_view %}style="font-size:11px"{% else %}class="editable" data-field="reference" data-val="{{ e.reference }}" style="font-size:11px"{% endif %}>{% if aje_view and e.reference %}<a href="{{ url_for('aje_entry', journal_id=account.id, ref=e.reference) }}" class="aje-edit" title="Edit AJE {{ e.reference }}">{{ e.reference }}{% if loop.first or entries[loop.index0 - 1].reference != e.reference %} <span class="aje-pen">✎</span>{% endif %}</a>{% else %}{{ e.reference }}{% endif %}</td>
       <td class="d {% if not aje_view %}editable{% endif %}" {% if not aje_view %}data-field="description" data-val="{{ e.description }}"{% endif %}>{{ e.description }}</td>
       <td class="r {% if e.line_count <= 2 and not aje_view %}editable{% endif %}" data-field="amount" data-val="{{ e.amount }}" {% if e.line_count > 2 %}data-split="1"{% endif %}>{% if e.amount > 0 %}{{ e.amount|money }}{% elif e.amount < 0 %}({{ (-e.amount)|money }}){% else %}—{% endif %}</td>
-      <td class="r b">{% if sort_by == 'description' %}—{% else %}{{ e.running_balance|money }}{% endif %}</td>
+      {%- set pn = pins.get(e.line_id) if sort_by != 'description' else none %}
+      <td class="r b rb{% if pn %} pin pin-{{ pn.status }}{% endif %}" data-rb="{{ e.running_balance }}"
+          {% if pn %}title="Pinned {{ pn.pinned|money }}{% if pn.status == 'ok' %}, ties{% else %}, books {{ pn.current|money }}, off {{ pn.diff|money }}{% endif %}{% if pn.memo %}&#10;{{ pn.memo }}{% endif %}"{% endif %}>{% if sort_by == 'description' %}—{% else %}{{ e.running_balance|money }}{% endif %}{% if pn %}<span class="pin-flag" onclick="event.stopPropagation(); openPinBox(this.closest('tr'))"></span>{% endif %}</td>
       <td>{% if aje_view %}{% if e.cross_accounts %}<span class="xa">{{ e.cross_accounts }}</span>{% endif %}{% elif e.line_count > 2 %}<a href="{{ url_for('edit_transaction', txn_id=e.txn_id) }}?from_account={{ account.id }}{% if parent_report %}&amp;from_report={{ parent_report.id }}{% endif %}&amp;return_to={{ ('/ledger/' ~ account.id|string ~ '?from_report=' ~ (parent_report.id|string if parent_report else '') ~ '#txn-' ~ e.txn_id|string)|urlencode }}" class="xa split" title="Split — edit in transaction detail">–split–</a>{% elif e.cross_accounts %}<span class="xa editable" data-field="account" data-val="{{ e.cross_accounts }}" title="Click to edit account">{{ e.cross_accounts }}</span>{% endif %}</td>
     </tr>
     {% endfor %}
@@ -346,7 +392,7 @@
       <td><input type="text" name="description" id="em" placeholder="Description..." tabindex="3"></td>
       <td><input type="text" name="amount" id="ea" class="ai" placeholder="0.00" tabindex="4"></td>
       <td><input type="text" name="balance" id="eb" class="ai" placeholder="=bal" tabindex="5"
-           title="Balance entry: leave Amount blank and type the running balance after this entry — the amount is derived (target − current balance)"></td>
+           title="Target balance entry: leave Amount blank and type the running balance after this entry — the amount is derived (target − current balance)"></td>
       <td class="aw">
         <input type="text" name="cross_account" id="ex" placeholder="Acct" tabindex="6" autocomplete="off">
         <div class="al" id="dd"></div>
@@ -366,6 +412,30 @@
   {% if parent_report and parent_report.name == 'AJE' %}
   <div class="proc-item" style="padding:5px 10px;cursor:pointer" onmouseover="this.style.background='var(--accent-bg)'" onmouseout="this.style.background=''" onclick="openCswImport()">Import CsW AJE <span style="color:var(--muted);float:right">file</span></div>
   {% endif %}
+  {% if not aje_view and sort_by != 'description' %}
+  <div class="proc-item" style="padding:5px 10px;cursor:pointer" onmouseover="this.style.background='var(--accent-bg)'" onmouseout="this.style.background=''" onclick="openPinBox()">Pin balance <span style="color:var(--muted);float:right">row</span></div>
+  {% endif %}
+</div>
+
+<!-- v188 — Pin balance: a sticky note on the selected row's running balance -->
+<div id="pinBox">
+  <div style="display:flex;justify-content:space-between;align-items:center">
+    <b>📌 Pin balance</b>
+    <button onclick="closePinBox()" style="background:none;border:none;font-size:16px;cursor:pointer;color:var(--muted);padding:0 2px;line-height:1">&times;</button>
+  </div>
+  <div id="pinWhere" style="color:var(--muted);margin-top:2px"></div>
+  <label for="pinAmt">Balance should be</label>
+  <input type="text" id="pinAmt" autocomplete="off">
+  <div id="pinNow" style="margin-top:3px;font-size:11px"></div>
+  <label for="pinMemo">Note</label>
+  <textarea id="pinMemo" rows="3" placeholder="e.g. Mar statement closing balance"></textarea>
+  <div id="pinErr" style="color:#c0392b;margin-top:4px"></div>
+  <div style="display:flex;gap:6px;margin-top:8px">
+    <button class="btn btn-sm btn-primary" onclick="savePin()">Pin</button>
+    <button class="btn btn-sm" id="pinDel" style="color:var(--neg)" onclick="deletePin()">Remove pin</button>
+    <span style="flex:1"></span>
+    <button class="btn btn-sm" onclick="closePinBox()">Cancel</button>
+  </div>
 </div>
 
 <!-- Move Transactions Modal -->
@@ -573,7 +643,7 @@ const IS_AJE_JOURNAL = {{ 'true' if is_aje_journal else 'false' }};
 const AJE_VIEW = {{ 'true' if aje_view else 'false' }};
 
 // ── AJE view: select a leg, F5 to the account ────────────────────────────
-// LAP drill-down, kept available here so you do not have to switch to Ledger
+// Direct drill-down, kept available here so you do not have to switch to Ledger
 // view just to go and look at something. Selection is NAVIGATION only — the
 // entry is still edited whole, through Edit AJE.
 if (AJE_VIEW) {
@@ -650,7 +720,7 @@ if (IS_AJE_JOURNAL) {
   });
 }
 
-// ── Scroll to bottom of ledger on load (LAP workflow: open at most recent) ──
+// ── Scroll to bottom of ledger on load (open at most recent) ──
 document.addEventListener('DOMContentLoaded', function() {
   const lt = document.getElementById('lt');
   if (lt) {
@@ -659,7 +729,7 @@ document.addEventListener('DOMContentLoaded', function() {
       rows[rows.length - 1].scrollIntoView({ block: 'end' });
     }
   }
-  // LAP: land in the entry row's date field, selected, so you can type a date immediately.
+  // Land in the entry row's date field, selected, so you can type a date immediately.
   const ed = document.getElementById('ed');
   if (ed) { ed.focus(); ed.select(); }
 });
@@ -735,7 +805,7 @@ const xi = document.getElementById('ex');
 const dd = document.getElementById('dd');
 let ahi = -1, ar = [];
 
-// ── LAP keyboard cell navigation (entry row) ──
+// ── Keyboard cell navigation (entry row) ──
 // Left/Right move between entry columns, but only at the field EDGE (so mid-field
 // arrows still move the text caret to fix a typo). Up/Down stay in the autocomplete
 // dropdowns and never escape to a ledger row.
@@ -757,7 +827,7 @@ xi.addEventListener('input', async function() {
   const r = await fetch('/api/account-search?q=' + encodeURIComponent(q) + '&posting=1');
   ar = await r.json();
   dd.innerHTML = ar.map((a,i) =>
-    `<div class="ai2" data-i="${i}" data-n="${a.name}"><b>${a.name}</b> <span style="color:var(--muted);font-size:11px">${a.description||''}</span></div>`
+    `<div class="ai2" data-i="${i}" data-n="${esc(a.name)}"><b>${esc(a.name)}</b> <span style="color:var(--muted);font-size:11px">${esc(a.description)}</span></div>`
   ).join('');
   ahi = -1;
   positionDropdown(xi, dd);
@@ -820,7 +890,7 @@ descInput.addEventListener('input', async function() {
   const suggestions = await r.json();
   if (suggestions.length === 0) { descDD.classList.remove('open'); return; }
   descDD.innerHTML = suggestions.map((s,i) =>
-    `<div class="ai2" data-i="${i}" data-v="${s.replace(/"/g,'&quot;')}">${s}</div>`
+    `<div class="ai2" data-i="${i}" data-v="${esc(s)}">${esc(s)}</div>`
   ).join('');
   dahi = -1;
   positionDropdown(descInput, descDD);
@@ -888,7 +958,7 @@ document.querySelector('tbody').addEventListener('dblclick', function(e) {
     msg.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);background:var(--surface);border:1px solid var(--border);padding:16px 24px;border-radius:4px;box-shadow:0 4px 20px rgba(0,0,0,.25);z-index:999;text-align:center;font-size:12px;max-width:320px';
     msg.innerHTML = '<div style="font-weight:600;margin-bottom:6px">Split Transaction</div>' +
       '<div style="color:var(--muted);margin-bottom:10px">This entry has multiple lines. To change amounts, edit the full distribution.</div>' +
-      '<a href="'+editUrl+'" class="btn btn-sm btn-primary" style="margin-right:4px">Open Detail</a>' +
+      '<a href="'+esc(editUrl)+'" class="btn btn-sm btn-primary" style="margin-right:4px">Open Detail</a>' +
       '<button class="btn btn-sm" onclick="this.closest(\'div\').remove()">Cancel</button>';
     document.body.appendChild(msg);
     return;
@@ -948,7 +1018,7 @@ function startEdit(td) {
       const r = await fetch('/api/account-search?q=' + encodeURIComponent(q));
       const accts = await r.json();
       acctDD.innerHTML = accts.map(a =>
-        `<div data-n="${a.name}" style="padding:3px 6px;cursor:pointer;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${a.name}</b><span style="color:var(--muted)">${a.description||''}</span></div>`
+        `<div data-n="${esc(a.name)}" style="padding:3px 6px;cursor:pointer;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${esc(a.name)}</b><span style="color:var(--muted)">${esc(a.description)}</span></div>`
       ).join('');
       acctHi = -1;
       acctDD.style.display = accts.length > 0 ? 'block' : 'none';
@@ -1080,7 +1150,7 @@ document.addEventListener('keydown', function(e) {
 
   if (e.key === 'F2' || (e.key === 'Escape' && !inEntry)) {
     e.preventDefault();
-    // F2 = CONTRACT / drill UP (LAP) — the opposite of drilling down. It goes to
+    // F2 = CONTRACT / drill UP — the opposite of drilling down. It goes to
     // the report THIS ACCOUNT lives on, never to wherever you happened to come
     // from. Jumping from an AJE into a balance-sheet account and pressing F2
     // belongs on the balance sheet, not back at the AJE.
@@ -1253,7 +1323,7 @@ function clr() {
 }
 
 function ss(t, m) {
-  document.getElementById('es').innerHTML = `<span class="${t}">${m}</span>`;
+  document.getElementById('es').innerHTML = `<span class="${esc(t)}">${esc(m)}</span>`;
   setTimeout(() => document.getElementById('es').style.opacity = '0.5', 3000);
 }
 
@@ -1262,6 +1332,106 @@ document.addEventListener('click', function(e) {
   const pm = document.getElementById('procMenu');
   if (pm.style.display === 'block' && !pm.contains(e.target)) pm.style.display = 'none';
 });
+
+// Right-click a ledger row = the same Procedures menu as backslash, for that row.
+document.querySelector('#lt tbody') && document.querySelector('#lt tbody').addEventListener('contextmenu', function(e) {
+  const tr = e.target.closest('tr.tr');
+  if (!tr || e.target.closest('input,textarea')) return;
+  e.preventDefault();
+  const i = trs.indexOf(tr);
+  if (i >= 0) selTr(i);
+  const pm = document.getElementById('procMenu');
+  pm.style.top = Math.min(e.clientY, window.innerHeight - 140) + 'px';
+  pm.style.left = Math.min(e.clientX, window.innerWidth - 240) + 'px';
+  pm.style.display = 'block';
+});
+
+/* ═══ Pinned balances (v188) ═══
+   A sticky note on one row's running balance. The figure is typed (or left as
+   the balance now); the outline goes green while the books agree, red when not. */
+const PINS = {{ pins|tojson }};
+let pinTr = null;
+
+function centsPlain(c) {
+  const neg = c < 0; c = Math.abs(c);
+  const s = Math.floor(c / 100).toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',') + '.' + String(c % 100).padStart(2, '0');
+  return neg ? '-' + s : s;
+}
+
+function openPinBox(tr) {
+  document.getElementById('procMenu').style.display = 'none';
+  tr = tr || (selRow >= 0 ? trs[selRow] : null);
+  if (!tr) { ss('err', 'Pick a row first, then pin its balance.'); return; }
+  pinTr = tr;
+  const lid = tr.dataset.lid, cell = tr.querySelector('td.rb');
+  const now = parseInt(cell.dataset.rb, 10);
+  const p = PINS[lid];
+  const tds = tr.querySelectorAll('td');
+  document.getElementById('pinWhere').textContent =
+    tds[2].textContent.trim() + '  ' + (tds[4].textContent.trim()).slice(0, 40);
+  document.getElementById('pinAmt').value = centsPlain(p ? p.pinned : now);
+  document.getElementById('pinMemo').value = p ? p.memo : '';
+  document.getElementById('pinNow').innerHTML = p
+    ? (p.status === 'ok' ? '<span style="color:#3c8a3c">Ties: books ' + esc(centsPlain(now)) + '</span>'
+       : '<span style="color:#c0392b">Books ' + esc(centsPlain(now)) + ', off ' + esc(centsPlain(p.diff)) + '</span>')
+    : '<span style="color:var(--muted)">Books now ' + esc(centsPlain(now)) + '. Enter keeps it.</span>';
+  document.getElementById('pinErr').textContent = '';
+  document.getElementById('pinDel').style.display = p ? '' : 'none';
+  const box = document.getElementById('pinBox'), r = cell.getBoundingClientRect();
+  box.style.display = 'block';
+  box.style.top = Math.max(6, Math.min(r.bottom + 4, window.innerHeight - box.offsetHeight - 6)) + 'px';
+  box.style.left = Math.max(6, Math.min(r.right - 300, window.innerWidth - 306)) + 'px';
+  const a = document.getElementById('pinAmt'); a.focus(); a.select();
+}
+
+function closePinBox() { document.getElementById('pinBox').style.display = 'none'; pinTr = null; }
+
+function pinReload() {
+  const tid = pinTr ? pinTr.dataset.tid : '';
+  if (tid) history.replaceState(null, '', location.pathname + location.search + '#txn-' + tid);
+  location.reload();
+}
+
+async function savePin() {
+  if (!pinTr) return;
+  const r = await fetch('/api/pin', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({line_id: pinTr.dataset.lid,
+                          amount: document.getElementById('pinAmt').value,
+                          memo: document.getElementById('pinMemo').value})});
+  const d = await r.json();
+  if (!d.ok) { document.getElementById('pinErr').textContent = d.error; return; }
+  pinReload();
+}
+
+async function deletePin() {
+  const p = pinTr && PINS[pinTr.dataset.lid];
+  if (!p) return;
+  const d = await (await fetch('/api/pin/' + p.id + '/delete', {method:'POST'})).json();
+  if (!d.ok) { document.getElementById('pinErr').textContent = d.error; return; }
+  pinReload();
+}
+
+async function unpinGone(id) {
+  const d = await (await fetch('/api/pin/' + id + '/delete', {method:'POST'})).json();
+  if (d.ok) location.reload(); else ss('err', d.error);
+}
+
+// Keys inside the box stay in the box: Enter in the figure pins, Esc cancels.
+document.getElementById('pinBox').addEventListener('keydown', function(e) {
+  e.stopPropagation();
+  if (e.key === 'Escape') { e.preventDefault(); closePinBox(); }
+  else if (e.key === 'Enter' && e.target.id === 'pinAmt') { e.preventDefault(); savePin(); }
+});
+document.addEventListener('mousedown', function(e) {
+  const box = document.getElementById('pinBox');
+  if (box.style.display === 'block' && !box.contains(e.target) && !e.target.closest('.pin-flag, #procMenu')) closePinBox();
+});
+
+// #pin-<line id> (the strip's jump) selects that row.
+if (location.hash.startsWith('#pin-')) {
+  const tr = document.querySelector('tr.tr[data-lid="' + location.hash.slice(5) + '"]');
+  if (tr) setTimeout(() => selTr(trs.indexOf(tr)), 50);
+}
 
 /* ═══ Move Transactions Modal ═══ */
 let moveTargetHi = -1;
@@ -1286,9 +1456,9 @@ function openMoveModal() {
       : '(' + (Math.abs(amtNum) / 100).toFixed(2) + ')';
 
     const row = document.createElement('tr');
-    row.innerHTML = `<td style="text-align:center"><input type="checkbox" class="move-cb" data-lid="${lid}"></td>
-      <td>${date}</td><td style="font-size:11px">${ref}</td>
-      <td style="white-space:normal;max-width:250px;overflow:hidden;text-overflow:ellipsis">${desc}</td>
+    row.innerHTML = `<td style="text-align:center"><input type="checkbox" class="move-cb" data-lid="${esc(lid)}"></td>
+      <td>${esc(date)}</td><td style="font-size:11px">${esc(ref)}</td>
+      <td style="white-space:normal;max-width:250px;overflow:hidden;text-overflow:ellipsis">${esc(desc)}</td>
       <td style="text-align:right">${amtFmt}</td>`;
     tbody.appendChild(row);
   });
@@ -1330,7 +1500,7 @@ moveInput.addEventListener('input', async function() {
   const r = await fetch('/api/account-search?q=' + encodeURIComponent(q) + '&posting=1');
   const accts = await r.json();
   moveDD.innerHTML = accts.map((a, i) =>
-    `<div class="ai2" data-i="${i}" data-n="${a.name}"><b>${a.name}</b> <span style="color:var(--muted);font-size:11px">${a.description || ''}</span></div>`
+    `<div class="ai2" data-i="${i}" data-n="${esc(a.name)}"><b>${esc(a.name)}</b> <span style="color:var(--muted);font-size:11px">${esc(a.description)}</span></div>`
   ).join('');
   moveTargetHi = -1;
   moveDD.classList.toggle('open', accts.length > 0);
@@ -1641,9 +1811,9 @@ function stripeRenderDropdown(dd, items, row) {
   dd.innerHTML = items.map((c, i) =>
     `<div class="stripe-dd-item" data-idx="${i}" style="padding:4px 8px;cursor:pointer;border-bottom:1px solid var(--border-light)"
       onmouseover="this.style.background='var(--accent-bg)'" onmouseout="this.style.background=''"
-      onclick="stripeSelectCustomer('${c.name}',${row})">
-      <span style="font-family:var(--mono);font-weight:600">${c.name}</span>
-      ${c.description ? `<span style="color:var(--muted);margin-left:6px;font-size:11px">${c.description}</span>` : ''}
+      data-n="${esc(c.name)}" onclick="stripeSelectCustomer(this.dataset.n,${row})">
+      <span style="font-family:var(--mono);font-weight:600">${esc(c.name)}</span>
+      ${c.description ? `<span style="color:var(--muted);margin-left:6px;font-size:11px">${esc(c.description)}</span>` : ''}
     </div>`
   ).join('');
   dd.style.display = 'block';
@@ -1820,7 +1990,7 @@ function cswParse() {
     .then(d => {
       btn.disabled = false;
       if (!d.ok) {
-        document.getElementById('cswParseStatus').innerHTML = '<span style="color:var(--neg)">' + d.error + '</span>';
+        document.getElementById('cswParseStatus').innerHTML = '<span style="color:var(--neg)">' + esc(d.error) + '</span>';
         return;
       }
       cswCacheKey = d.cache_key;
@@ -1833,7 +2003,7 @@ function cswParse() {
       if (!prefixInput.value) prefixInput.value = d.default_prefix || 'AJE';
 
       document.getElementById('cswParseStatus').innerHTML =
-        '<span style="color:var(--pos)">Parsed ' + d.entry_count + ' entries (' + d.format.toUpperCase() + ' format)</span>';
+        '<span style="color:var(--pos)">Parsed ' + esc(d.entry_count) + ' entries (' + esc(String(d.format).toUpperCase()) + ' format)</span>';
 
       // Build mapping table
       cswBuildMapTable();
@@ -1845,7 +2015,7 @@ function cswParse() {
     })
     .catch(err => {
       btn.disabled = false;
-      document.getElementById('cswParseStatus').innerHTML = '<span style="color:var(--neg)">Error: ' + err.message + '</span>';
+      document.getElementById('cswParseStatus').innerHTML = '<span style="color:var(--neg)">Error: ' + esc(err.message) + '</span>';
     });
 }
 
@@ -1859,13 +2029,13 @@ function cswBuildMapTable() {
     tr.style.borderBottom = '1px solid var(--border)';
     if (!matched) tr.style.background = 'rgba(255,80,80,.08)';
     tr.innerHTML =
-      '<td style="padding:4px 6px;font-size:11px">' + csw.name + '</td>' +
-      '<td style="padding:4px 6px;font-size:11px;color:var(--muted)">' + (csw.number || '') + '</td>' +
+      '<td style="padding:4px 6px;font-size:11px">' + esc(csw.name) + '</td>' +
+      '<td style="padding:4px 6px;font-size:11px;color:var(--muted)">' + esc(csw.number) + '</td>' +
       '<td style="padding:4px 6px;text-align:center;color:var(--muted)">&rarr;</td>' +
       '<td style="padding:4px 6px;position:relative">' +
-        '<input type="text" class="csw-map-input" data-csw="' + csw.name.replace(/"/g, '&quot;') + '" ' +
-          'value="' + (matched ? match.name : '') + '" ' +
-          (matched ? 'data-id="' + match.id + '"' : '') +
+        '<input type="text" class="csw-map-input" data-csw="' + esc(csw.name) + '" ' +
+          'value="' + esc(matched ? match.name : '') + '" ' +
+          (matched ? 'data-id="' + esc(match.id) + '"' : '') +
           ' style="width:100%;font-size:11px;padding:2px 4px;font-family:var(--mono);' +
           (!matched ? 'border-color:var(--neg);' : '') + '" ' +
           'oninput="cswSearchAccount(this)" onfocus="cswSearchAccount(this)">' +
@@ -1964,9 +2134,9 @@ function cswBuildPreview() {
     const hdr = document.createElement('tr');
     hdr.style.cssText = 'background:var(--surface-raised);font-weight:600;' + (idx > 0 ? 'border-top:2px solid var(--border);' : '');
     hdr.innerHTML =
-      '<td style="padding:3px 6px;font-family:var(--mono)">' + ref + '</td>' +
-      '<td style="padding:3px 6px">' + entry.date + '</td>' +
-      '<td colspan="3" style="padding:3px 6px">' + (entry.description || '').substring(0, 60) + '</td>';
+      '<td style="padding:3px 6px;font-family:var(--mono)">' + esc(ref) + '</td>' +
+      '<td style="padding:3px 6px">' + esc(entry.date) + '</td>' +
+      '<td colspan="3" style="padding:3px 6px">' + esc((entry.description || '').substring(0, 60)) + '</td>';
     tbody.appendChild(hdr);
 
     // Detail lines
@@ -1977,7 +2147,7 @@ function cswBuildPreview() {
       tr.innerHTML =
         '<td style="padding:2px 6px"></td>' +
         '<td style="padding:2px 6px"></td>' +
-        '<td style="padding:2px 6px;font-size:10px;color:var(--muted)">' + gridName + ' <span style="color:var(--muted);font-size:9px">(' + line.csw_account.substring(0, 30) + ')</span></td>' +
+        '<td style="padding:2px 6px;font-size:10px;color:var(--muted)">' + esc(gridName) + ' <span style="color:var(--muted);font-size:9px">(' + esc(line.csw_account.substring(0, 30)) + ')</span></td>' +
         '<td style="padding:2px 6px;text-align:right;font-family:var(--mono);font-size:11px;color:var(--pos)">' + (amt > 0 ? cswFmtMoney(amt) : '') + '</td>' +
         '<td style="padding:2px 6px;text-align:right;font-family:var(--mono);font-size:11px;color:var(--neg)">' + (amt < 0 ? '(' + cswFmtMoney(amt) + ')' : '') + '</td>';
       tbody.appendChild(tr);

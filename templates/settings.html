@@ -49,6 +49,11 @@
         <input type="text" name="lock_date" value="{{ lock_date }}" placeholder="yyyy-mm-dd"
                class="opt-date">
         <p class="opt-hint">No postings on or before this date. Blank = no lock.</p>
+        {% if lock_date %}
+        <label class="opt-hint" style="display:block;margin-top:4px;text-transform:none;font-weight:400">
+          <input type="checkbox" name="reopen_lock" value="1">
+          Reopen a locked period (moving the date back or clearing it is recorded)</label>
+        {% endif %}
       </div>
     </div>
   </div>
@@ -99,30 +104,22 @@
     <p class="opt-hint" style="margin:0 0 10px">
       F8 splits out tax paid on purchases (ITCs). F9 splits out tax collected on sales.</p>
 
-    <div class="opt-grid" style="max-width:500px">
-      <div class="form-group" style="margin-bottom:6px">
-        <label>Tax Rate Numerator</label>
-        <input type="text" name="gst_rate_num" value="{{ gst_rate_num }}" style="font-family:var(--mono);width:60px" placeholder="5">
-      </div>
-      <div class="form-group" style="margin-bottom:6px">
-        <label>Tax Rate Denominator</label>
-        <input type="text" name="gst_rate_den" value="{{ gst_rate_den }}" style="font-family:var(--mono);width:60px" placeholder="105">
-      </div>
+    <div class="form-group" style="margin-bottom:6px;max-width:500px">
+      <label>GST code</label>
+      <select name="gst_code" style="font-size:12.5px">
+        {% for tc in tax_codes %}{% if tc.rate_percent > 0 %}
+        <option value="{{ tc.id }}" {% if tc.id == gst_code %}selected{% endif %}>{{ tc.id }} &mdash; {{ tc.rate_percent }}% (paid {{ tc.paid_account or 'GST.IN' }}, collected {{ tc.collected_account or 'GST.OUT' }})</option>
+        {% endif %}{% endfor %}
+      </select>
     </div>
     <p class="opt-hint" style="margin:2px 0 12px">
-      Tax = gross &times; {{ gst_rate_num }} / {{ gst_rate_den }}. For 5% GST use 5/105. For 13% HST use 13/113.</p>
+      The rate and the tax accounts come from this tax code, the same one the import
+      rules use (Rules &rarr; Tax codes), so there is one GST rate in the books.
+      Tax = gross &times; rate / (100 + rate).</p>
 
     <div class="opt-grid" style="max-width:500px">
       <div>
         <div style="font-size:12px;font-weight:700;margin-bottom:6px">F8 — Purchases (ITCs)</div>
-        <div class="form-group" style="margin-bottom:6px">
-          <label>Tax Account</label>
-          <select name="f8_tax_acct" style="font-size:12.5px;width:100%">
-            {% for a in accounts %}{% if a.account_type == 'posting' %}
-            <option value="{{ a.name }}" {% if a.name == f8_tax_acct %}selected{% endif %}>{{ a.name }}</option>
-            {% endif %}{% endfor %}
-          </select>
-        </div>
         <div class="form-group" style="margin-bottom:6px">
           <label>Default Posting Account</label>
           <select name="f8_post_acct" style="font-size:12.5px;width:100%">
@@ -135,14 +132,6 @@
       </div>
       <div>
         <div style="font-size:12px;font-weight:700;margin-bottom:6px">F9 — Sales (Collected)</div>
-        <div class="form-group" style="margin-bottom:6px">
-          <label>Tax Account</label>
-          <select name="f9_tax_acct" style="font-size:12.5px;width:100%">
-            {% for a in accounts %}{% if a.account_type == 'posting' %}
-            <option value="{{ a.name }}" {% if a.name == f9_tax_acct %}selected{% endif %}>{{ a.name }}</option>
-            {% endif %}{% endfor %}
-          </select>
-        </div>
         <div class="form-group" style="margin-bottom:6px">
           <label>Default Posting Account</label>
           <select name="f9_post_acct" style="font-size:12.5px;width:100%">
@@ -196,9 +185,67 @@
   </label>
 </div>
 
+<!-- ── 6. Users (v189) ── -->
+<div class="opt-sec" id="users">
+  <h2>Users</h2>
+  <div style="font-size:12px;color:var(--muted);margin-bottom:6px">
+    Who has worked in these books. Everyone is stamped on every change they make
+    (<a href="{{ url_for('audit_page') }}" style="color:var(--accent)">audit log</a>).
+    The browser is the person at this machine (set on the Library page); an agent
+    names itself with <code>GRID_AGENT</code>, or shows up as <b>AI</b>. A user's
+    <b>edit date</b> keeps them out of everything on or before it; the lock date
+    applies to everyone. Agents can call themselves anything, so the latest edit
+    date on any agent holds <b>every</b> agent, named or not. Only a person
+    changes this section.
+  </div>
+  <table style="width:100%;border-collapse:collapse;font-size:12.5px">
+    <tr style="text-align:left;color:var(--muted);font-size:11px">
+      <th style="padding:3px 6px">Slot</th><th>Who</th><th>Role</th><th>ID</th>
+      <th>Edit date</th><th></th></tr>
+    {% for u in users %}
+    <tr style="border-top:1px solid var(--border-light){% if not u.active %};color:var(--muted){% endif %}">
+      <td style="padding:4px 6px;font-family:var(--mono)">{{ u.slot }}</td>
+      <td><b style="font-family:var(--mono)">{{ u.initials }}</b> {{ u.name }}{% if me and me.id == u.id %} <span style="color:var(--muted)">(you)</span>{% endif %}{% if not u.active %} <i>retired</i>{% endif %}</td>
+      <td>{{ 'person' if u.role == 'human' else 'agent' }}</td>
+      <td style="font-family:var(--mono);font-size:11px">{{ u.id }}</td>
+      <td>
+        <form method="post" action="{{ url_for('user_edit_date', uid=u.id) }}" style="display:flex;gap:4px">
+          <input type="text" name="edit_date" value="{{ u.edit_date }}" placeholder="(lock date)"
+                 style="width:100px;font-family:var(--mono);font-size:12px">
+          <button type="submit" class="btn btn-sm">Set</button>
+        </form>
+      </td>
+      <td>
+        {% if u.id != 'u-ai' and not (me and me.id == u.id) %}
+        <form method="post" action="{{ url_for('user_active', uid=u.id) }}" style="display:inline">
+          <input type="hidden" name="active" value="{{ '0' if u.active else '1' }}">
+          <button type="submit" class="btn btn-sm">{{ 'Retire' if u.active else 'Reinstate' }}</button>
+        </form>
+        {% endif %}
+      </td>
+    </tr>
+    {% endfor %}
+  </table>
+</div>
+
 <!-- Book-level utilities moved to the Tools page (v137): they are things you
      DO to a file, not properties of the client. -->
-<!-- ── 7. About ── -->
+<!-- ── 7. Connect Your AI ── -->
+{% if ai_setup %}
+<div class="opt-sec">
+  <h2>Connect Your AI (Claude Desktop / MCP)</h2>
+  <p class="opt-hint" style="margin:0 0 8px">
+    One-click setup for Claude Desktop or any MCP client. Paste into your MCP config, then tell your AI: <code>{{ ai_setup.prompt }}</code>
+  </p>
+  <pre id="aiCfgSettings" style="background:var(--surface-raised);border:1px solid var(--border-light);padding:8px 10px;border-radius:3px;font-family:var(--mono);font-size:11px;overflow-x:auto;margin:0 0 8px">{{ ai_setup.config_json }}</pre>
+  <div style="display:flex;gap:6px;align-items:center">
+    <button type="button" class="btn btn-sm btn-primary" onclick="copyAiCfg('aiCfgSettings', this)">Copy MCP Config</button>
+    <button type="button" class="btn btn-sm" onclick="copyAiPlain({{ ai_setup.prompt|tojson|forceescape }}, this)">Copy Prompt</button>
+  </div>
+</div>
+{% endif %}
+
+<!-- ── 8. About ── -->
 <div class="opt-sec" style="font-size:12.5px;color:var(--muted)">
   <h2>About Your Books</h2>
   Database: <code style="font-size:12px">{{ db_path }}</code><br><br>
@@ -213,9 +260,19 @@
   <form method="post" action="{{ url_for('backup_now') }}" style="display:inline">
     <button type="submit" class="btn btn-sm" style="margin-top:6px">Backup Now</button>
   </form>
-  <div style="margin-top:6px"><strong>Restore:</strong> close the books, then copy a snapshot from
-  <code>backups/</code> over the .db file (or open the snapshot directly from the Library to inspect it first).
-  Box version history is a second line of defence on the whole folder.</div>
+  {% if backups %}
+  <form method="post" action="{{ url_for('backup_restore') }}" style="margin-top:8px"
+        onsubmit="return confirm('Put this snapshot back as the books? Everything since it was taken is set aside (kept in backups/, not deleted).')">
+    <strong>Restore:</strong>
+    <select name="snapshot" style="font-family:var(--mono);font-size:12px">
+      {% for b in backups|reverse %}{% set n = b.replace('\\', '/').split('/')[-1] %}<option value="{{ n }}">{{ n }}</option>{% endfor %}
+    </select>
+    <button type="submit" class="btn btn-sm">Restore</button>
+  </form>
+  <div style="margin-top:4px;color:var(--muted)">The current books are moved to
+  <code>backups/before-restore-&lt;time&gt;/</code> first, so a restore can be undone. Do not copy a
+  snapshot over the .db by hand: a leftover <code>books.db-wal</code> beside it would be replayed onto it.</div>
+  {% endif %}
 </div>
 
 <script>
@@ -233,5 +290,11 @@
       });
     });
   });
+  function copyAiCfg(id, btn) { copyAiPlain(document.getElementById(id).textContent, btn); }
+  function copyAiPlain(txt, btn) {
+    const done = () => { const o = btn.textContent; btn.textContent = 'Copied ✓'; setTimeout(() => btn.textContent = o, 1400); };
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(txt).then(done);
+    else { const t = document.createElement('textarea'); t.value = txt; document.body.appendChild(t); t.select(); document.execCommand('copy'); t.remove(); done(); }
+  }
 </script>
 {% endblock %}

@@ -38,7 +38,7 @@
       <span class="ls-code">{{ s.code }}</span><span class="n">{{ s.n }}</span>
     </a>
     {% else %}
-    <div style="padding:4px 8px;color:var(--muted)">None yet — set a code with the LS button on any account ledger.</div>
+    <div style="padding:4px 8px;color:var(--muted)">None yet. Set them on the <a href="{{ url_for('chart_page') }}">Chart</a>.</div>
     {% endfor %}
   </div>
 
@@ -75,8 +75,9 @@
     </table>
   {% else %}
     <p style="font-size:13px;color:var(--muted);max-width:520px">
-      Pick a lead sheet on the left. Assign accounts to sheets with the <b>LS</b> button
-      on any account ledger (codes like A, B-1, E-1 — your practice convention).
+      Pick a lead sheet on the left. Assign accounts to sheets on the
+      <a href="{{ url_for('chart_page') }}">Chart</a>, where every account's lead sheet and
+      GIFI code sit side by side (codes like A, B-1, E-1 — your practice convention).
       Mark statement lines with their working-paper reference by right-clicking
       the line on the BS/IS → <b>Reference…</b></p>
   {% endif %}

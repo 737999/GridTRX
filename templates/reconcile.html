@@ -55,7 +55,7 @@
     {% if from_report %}<input type="hidden" name="from_report" value="{{ from_report }}">{% endif %}
     <label style="font-weight:600">Statement date</label>
     <input type="text" name="stmt_date" id="stmtDate" value="{{ stmt_date }}" placeholder="yyyy-mm-dd" style="width:100px;text-align:left"
-      title="Stamped into the ✓ field of each item you clear — the closed view groups by it (LAP [Rec] value)">
+      title="Stamped into the ✓ field of each item you clear — the closed view groups by it">
     <label style="font-weight:600">Opening</label>
     <input type="text" name="stmt_open" value="{{ stmt_open }}" placeholder="0.00"
       title="Opening balance printed on the statement — must equal the cleared balance BEFORE you clear anything, or a prior reconciliation is incomplete / a statement is missing">
@@ -68,7 +68,7 @@
 {% if diff_open is not none and diff_open != 0 %}
 <div style="margin:-6px 0 12px;padding:6px 10px;border:1px solid #cc8888;border-radius:4px;font-size:12px;color:#c33">
   Statement opening is off by <b style="font-family:var(--mono)">{{ diff_open|money }}</b> from the cleared balance —
-  the previous reconciliation is incomplete or a statement was skipped. Fix that before clearing this one (LAP step 1).
+  the previous reconciliation is incomplete or a statement was skipped. Fix that before clearing this one.
 </div>
 {% elif diff_open is not none %}
 <div style="margin:-6px 0 12px;padding:6px 10px;border:1px solid var(--accent);border-radius:4px;font-size:12px;color:var(--accent)">
@@ -182,7 +182,7 @@ async function toggleRec(cb) {
   const lid = cb.dataset.lid;
   const row = cb.closest('tr');
 
-  // Stamp the statement date into the [Rec] field when clearing (LAP semantics)
+  // Stamp the statement date into the [Rec] field when clearing
   const tag = (document.getElementById('stmtDate') || {value:''}).value.trim();
   const body = new URLSearchParams({tag: tag});
   const r = await fetch('/api/reconcile-toggle/' + lid, {method:'POST', body: body,

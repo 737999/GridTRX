@@ -76,9 +76,11 @@
   {% if itype in ('account', 'total') and item.acct_desc %}
     {% set desc = item.acct_desc %}
   {% else %}
-    {% set desc = item.description or item.acct_desc or item.acct_name or '' %}
+    {% set desc = item.description or item.acct_desc or '' %}
   {% endif %}
   {% set indent = item.indent or 0 %}
+  {# v174: a blank label styled single/double is a rule, as on screen #}
+  {% if itype == 'label' and not desc and item.sep_style in ('single', 'double') %}{% set itype = 'separator' %}{% endif %}
 
   {% if itype == 'label' %}
     {% if desc %}

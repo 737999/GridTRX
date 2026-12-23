@@ -130,11 +130,6 @@
 /* L/S — the lead-sheet index mark. Blank until the operator says otherwise. */
 .ls-cell { text-align:right; font-family:var(--mono); font-size:10px; color:var(--muted);
   white-space:nowrap; padding-right:4px; }
-.ls-cell[data-aid] { cursor:pointer; }
-.ls-cell[data-aid]:hover { background:var(--accent-bg); }
-.ls-cell input { width:34px; font-family:var(--mono); font-size:10px; text-align:right;
-  padding:0 2px; border:1px solid var(--sel-border); border-radius:2px;
-  background:var(--surface); color:inherit; text-transform:uppercase; }
 
 /* Run Procedure — a plain list of jobs, no chrome to learn */
 #procbox .pb-back { position:fixed; inset:0; background:rgba(0,0,0,.35); z-index:400; }
@@ -177,8 +172,8 @@
   <col style="width:auto; min-width:200px">
   <col style="width:52px">
   {% for label in col_labels %}<col style="width:110px">{% endfor %}
-  {% if show_gifi %}<col style="width:50px">{% endif %}
-  {% if show_ls %}<col style="width:42px">{% endif %}
+  <col style="width:50px">
+  <col style="width:42px">
   {% if show_setup %}
   <col style="width:80px">
   <col style="width:25px">
@@ -196,8 +191,8 @@
   <th>Description</th>
   <th class="r" style="font-size:10px;color:var(--muted)" title="Working-paper reference — right-click a line to add">Ref</th>
   {% for label in col_labels %}<th class="r">{{ label }}</th>{% endfor %}
-  {% if show_gifi %}<th class="r" style="width:50px;font-size:10px;color:var(--muted)">GIFI</th>{% endif %}
-  {% if show_ls %}<th class="r" style="width:42px;font-size:10px;color:var(--muted)" title="Lead sheet — click a line to type its index mark (max 3)">L/S</th>{% endif %}
+  <th class="r" style="width:50px;font-size:10px;color:var(--muted)" title="GIFI code — click a line to pick it from the CRA list">GIFI</th>
+  <th class="r" style="width:42px;font-size:10px;color:var(--muted)" title="Lead sheet — click a line to type its index mark (max 3)">L/S</th>
   {% if show_setup %}
   <th class="setup">Name</th>
   <th class="setup">B</th>
@@ -213,10 +208,8 @@
 {# L/S — the lead-sheet index mark. Deliberately dumb: click, type up to three
    characters, Enter. A letter (A, B, V) or the old section numbers (20, 30). #}
 {% macro ls_cell(aid) -%}
-  {%- if show_ls -%}
   <td class="ls-cell"{% if aid %} data-aid="{{ aid }}"{% endif %}
       title="{% if aid %}Lead sheet — click to type an index mark{% endif %}">{{ ls_map.get(aid, '') if aid else '' }}</td>
-  {%- endif -%}
 {%- endmacro %}
 
 <!-- Report Frame -->
@@ -282,7 +275,7 @@
         <td class="indent-{{indent}}">{{desc}}</td>
         <td class="ref-cell" data-iid="{{item.id}}">{{ item.ref_mark or '' }}</td>
         {% for b in bals %}<td></td>{% endfor %}
-        {% if show_gifi %}<td></td>{% endif %}{% if show_ls %}<td></td>{% endif %}
+        <td></td><td></td>
         {% if show_setup %}
         <td class="setup"></td>
         <td class="setup"></td>
@@ -295,7 +288,7 @@
         <td>&nbsp;</td>
         <td class="ref-cell"></td>
         {% for b in bals %}<td class="line"></td>{% endfor %}
-        {% if show_gifi %}<td></td>{% endif %}{% if show_ls %}<td></td>{% endif %}
+        <td></td><td></td>
         {% if show_setup %}
         <td class="setup"></td>
         <td class="setup"></td>
@@ -308,19 +301,19 @@
       {% if item.sep_style == 'single' %}
       <tr class="sep-single" data-type="sep" data-iid="{{item.id}}" data-pos="{{item.position}}" data-sep="single">
         <td></td><td class="ref-cell"></td>{% for b in bals %}{% set ct = col_types[loop.index0] if col_types|length > loop.index0 else 'actual' %}<td class="{% if ct == 'spacer' %}spacer-cell{% else %}line{% endif %}"></td>{% endfor %}
-        {% if show_gifi %}<td></td>{% endif %}{% if show_ls %}<td></td>{% endif %}
+        <td></td><td></td>
         {% if show_setup %}<td class="setup"></td><td class="setup"></td><td class="setup" data-f="sep_style" data-iid="{{item.id}}" style="cursor:pointer;text-align:center;font-weight:bold">S</td>{% for _ in range(scols - 3) %}<td class="setup"></td>{% endfor %}{% endif %}
       </tr>
       {% elif item.sep_style == 'double' %}
       <tr class="sep-double" data-type="sep" data-iid="{{item.id}}" data-pos="{{item.position}}" data-sep="double">
         <td></td><td class="ref-cell"></td>{% for b in bals %}{% set ct = col_types[loop.index0] if col_types|length > loop.index0 else 'actual' %}<td class="{% if ct == 'spacer' %}spacer-cell{% else %}line{% endif %}"></td>{% endfor %}
-        {% if show_gifi %}<td></td>{% endif %}{% if show_ls %}<td></td>{% endif %}
+        <td></td><td></td>
         {% if show_setup %}<td class="setup"></td><td class="setup"></td><td class="setup" data-f="sep_style" data-iid="{{item.id}}" style="cursor:pointer;text-align:center;font-weight:bold">D</td>{% for _ in range(scols - 3) %}<td class="setup"></td>{% endfor %}{% endif %}
       </tr>
       {% else %}
       <tr class="sep-blank" data-type="sep" data-iid="{{item.id}}" data-pos="{{item.position}}" data-sep="blank">
         <td>&nbsp;</td><td class="ref-cell"></td>{% for b in bals %}<td></td>{% endfor %}
-        {% if show_gifi %}<td></td>{% endif %}{% if show_ls %}<td></td>{% endif %}
+        <td></td><td></td>
         {% if show_setup %}<td class="setup"></td><td class="setup"></td><td class="setup" data-f="sep_style" data-iid="{{item.id}}" style="cursor:pointer;text-align:center"></td>{% for _ in range(scols - 3) %}<td class="setup"></td>{% endfor %}{% endif %}
       </tr>
       {% endif %}
@@ -330,7 +323,7 @@
         <td class="desc indent-{{indent}}">{% if item.computed %}<span class="computed-line" title="Computed from the perpetual ledger — not a posting account">{{desc}}</span>{% elif item.system %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" class="system-line" title="System account — Grid maintains this one. Set by Opening Balances; do not post to it by hand.">{{desc}}<span class="system-tag">system</span></a>{% elif item.account_id in sublink_ids %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" class="sublink" title="Opens its subledger">{{desc}} <span class="subarrow">›</span></a>{% else %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" style="color:inherit;text-decoration:none">{{desc}}</a>{% endif %}</td>
         <td class="ref-cell" data-iid="{{item.id}}">{{ item.ref_mark or '' }}</td>
         {{ render_cells(bals) }}
-        {% if show_gifi %}<td class="gifi-cell" data-aid="{{item.account_id}}" style="font-size:10px;color:var(--muted);cursor:pointer;text-align:right" title="{% if gifi_map.get(item.account_id) %}{{gifi_codes.get(gifi_map.get(item.account_id,''),'')}}{%endif%}">{{gifi_map.get(item.account_id, '')}}</td>{% endif %}{{ ls_cell(item.account_id) }}
+        <td class="gifi-cell" data-aid="{{item.account_id}}" data-code="{{gifi_map.get(item.account_id, '')}}" style="font-size:10px;color:var(--muted);text-align:right" title="{{gifi_codes.get(gifi_map.get(item.account_id,''),'') or 'GIFI code — click to pick one'}}">{{gifi_map.get(item.account_id, '')}}</td>{{ ls_cell(item.account_id) }}
         {% if show_setup %}
         <td class="setup" data-f="name">{{name}}</td>
         <td class="setup" style="cursor:pointer;text-align:center" title="Click to flip D↔C" onclick="flipSign({{item.account_id}}, this)">{{item.normal_balance or ''}}</td>
@@ -348,7 +341,7 @@
         <td class="indent-{{indent}}">{% if item.account_id %}{% if item.computed %}<span class="computed-line" title="Computed from the perpetual ledger — not a posting account">{{desc}}</span>{% elif item.system %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" class="system-line" title="System account — Grid maintains this one. Set by Opening Balances; do not post to it by hand.">{{desc}}<span class="system-tag">system</span></a>{% elif item.account_id in sublink_ids %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" class="sublink" title="Opens its subledger">{{desc}} <span class="subarrow">›</span></a>{% else %}<a href="/ledger/{{item.account_id}}?from_report={{report.id}}" style="color:inherit;text-decoration:none">{{desc}}</a>{% endif %}{% else %}{{desc}}{% endif %}</td>
         <td class="ref-cell" data-iid="{{item.id}}">{{ item.ref_mark or '' }}</td>
         {{ render_cells(bals) }}
-        {% if show_gifi %}<td></td>{% endif %}{{ ls_cell(item.account_id) }}
+        <td></td>{{ ls_cell(item.account_id) }}
         {% if show_setup %}
         <td class="setup" data-f="name">{{name}}</td>
         <td class="setup">{{item.normal_balance or ''}}</td>
@@ -542,7 +535,7 @@ ctx.addEventListener('click', function(e) {
   }
 });
 
-// LAP procedures: the menu names the jobs, you pick one, it asks for its date.
+// Procedures menu: names the jobs, you pick one, it asks for its date.
 // Whole jobs live here, never judgement — see app.PROCEDURES.
 function showProcedures() {
   fetch('/procedures').then(r => r.json()).then(list => {
@@ -552,8 +545,8 @@ function showProcedures() {
     box.id = 'procbox';
     box.innerHTML =
       '<div class="pb-back"></div><div class="pb-win"><div class="pb-hd">Run Procedure</div>' +
-      list.map(p => '<a class="pb-it" href="/procedure/' + p.key + '">' +
-                    '<b>' + p.title + '</b><span>' + p.note + '</span></a>').join('') +
+      list.map(p => '<a class="pb-it" href="/procedure/' + encodeURIComponent(p.key) + '">' +
+                    '<b>' + esc(p.title) + '</b><span>' + esc(p.note) + '</span></a>').join('') +
       '<div class="pb-ft">Esc to close</div></div>';
     document.body.appendChild(box);
     const shut = () => box.remove();
@@ -906,137 +899,6 @@ function doPrintCSV() {
   window.location.href = `/report/${REPORT_ID}/csv?begin=${encodeURIComponent(b)}&end=${encodeURIComponent(e)}`;
 }
 
-// ── L/S inline editor — click, type, Enter. Nothing pops up. ──
-{% if show_ls %}
-(function () {
-  const MAX = {{ ls_max }};
-  document.addEventListener('click', function (e) {
-    const cell = e.target.closest('.ls-cell[data-aid]');
-    if (!cell || cell.querySelector('input')) return;
-    const old = cell.textContent.trim();
-    const inp = document.createElement('input');
-    inp.type = 'text'; inp.value = old; inp.maxLength = MAX;
-    cell.textContent = ''; cell.appendChild(inp);
-    inp.focus(); inp.select();
-    let done = false;
-    const commit = function () {
-      if (done) return; done = true;
-      const v = inp.value.trim().toUpperCase().slice(0, MAX);
-      cell.textContent = v;
-      if (v === old) return;
-      fetch('/api/account-leadsheet/' + cell.dataset.aid, {
-        method: 'POST',
-        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-        body: new URLSearchParams({value: v})
-      }).then(r => r.json()).then(d => {
-        if (d.ok) cell.textContent = d.leadsheet;
-        else { cell.textContent = old; alert(d.error); }
-      }).catch(() => { cell.textContent = old; });
-    };
-    inp.onkeydown = function (ev) {
-      ev.stopPropagation();
-      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
-      if (ev.key === 'Escape') { done = true; cell.textContent = old; }
-    };
-    inp.onblur = commit;
-  });
-})();
-{% endif %}
-
-// ── GIFI inline editor ──
-{% if show_gifi %}
-(function() {
-  let gifiCodes = null;  // lazy-loaded
-  let activeCell = null;
-  let dropdown = null;
-
-  function createDropdown() {
-    const d = document.createElement('div');
-    d.id = 'gifi-dropdown';
-    d.style.cssText = 'position:absolute;z-index:999;background:#fff;border:1px solid #ccc;'
-      + 'max-height:200px;overflow-y:auto;font-size:11px;width:280px;box-shadow:0 2px 8px rgba(0,0,0,.15)';
-    d.innerHTML = '<input type="text" id="gifi-search" placeholder="Search GIFI..." '
-      + 'style="width:100%;padding:4px 6px;border:none;border-bottom:1px solid #eee;font-size:11px;box-sizing:border-box">'
-      + '<div id="gifi-list"></div>';
-    document.body.appendChild(d);
-    d.style.display = 'none';
-    return d;
-  }
-
-  function renderList(codes, filter) {
-    const list = document.getElementById('gifi-list');
-    const q = (filter || '').toLowerCase();
-    let html = '<div style="padding:3px 6px;cursor:pointer;color:#999" data-code="">(clear)</div>';
-    for (const c of codes) {
-      if (q && !c.code.includes(q) && !c.desc.toLowerCase().includes(q)) continue;
-      html += `<div style="padding:3px 6px;cursor:pointer" data-code="${c.code}" `
-        + `onmouseover="this.style.background='#f0f0f0'" onmouseout="this.style.background=''">`
-        + `<b>${c.code}</b> ${c.desc}</div>`;
-    }
-    list.innerHTML = html;
-    list.querySelectorAll('[data-code]').forEach(el => {
-      el.addEventListener('click', function() { selectGifi(this.dataset.code); });
-    });
-  }
-
-  function selectGifi(code) {
-    if (!activeCell) return;
-    const cell = activeCell;  // save ref before closeDropdown nulls it
-    const aid = cell.dataset.aid;
-    closeDropdown();
-    cell.textContent = code || '';
-    cell.title = '';
-    fetch('/api/gifi/set', {
-      method: 'POST', headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({account_id: parseInt(aid), gifi_code: code})
-    }).then(r => r.json()).then(data => {
-      if (data.ok) {
-        cell.title = data.description || '';
-      } else {
-        cell.textContent = '';
-        alert('Error: ' + data.error);
-      }
-    });
-  }
-
-  function closeDropdown() {
-    if (dropdown) dropdown.style.display = 'none';
-    activeCell = null;
-  }
-
-  document.addEventListener('click', function(e) {
-    const cell = e.target.closest('.gifi-cell');
-    if (!cell) { closeDropdown(); return; }
-    e.stopPropagation();
-    activeCell = cell;
-    if (!dropdown) dropdown = createDropdown();
-
-    // Position below the cell
-    const rect = cell.getBoundingClientRect();
-    dropdown.style.left = (rect.left + window.scrollX - 230) + 'px';
-    dropdown.style.top = (rect.bottom + window.scrollY + 2) + 'px';
-    dropdown.style.display = 'block';
-
-    // Load codes if needed
-    if (!gifiCodes) {
-      fetch('/api/gifi/codes').then(r => r.json()).then(codes => {
-        gifiCodes = codes;
-        renderList(codes, '');
-      });
-    } else {
-      renderList(gifiCodes, '');
-    }
-
-    const search = document.getElementById('gifi-search');
-    search.value = '';
-    search.focus();
-    search.oninput = function() { renderList(gifiCodes, this.value); };
-  });
-
-  document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') closeDropdown();
-  });
-})();
-{% endif %}
+// Lead-sheet and GIFI cells: templates/_classify.html (base.html), one copy.
 </script>
 {% endblock %}

@@ -15,7 +15,12 @@
 {% endblock %}
 
 {% block content %}
-<h1>Edit Transaction #{{ txn.id }}</h1>
+<div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:6px">
+  <h1 style="margin:0">Edit Transaction #{{ txn.id }}</h1>
+  {% if can_invoice %}
+  <a href="{{ url_for('invoice_pdf_route', txn_id=txn.id) }}" class="btn btn-sm btn-primary" target="_blank">Invoice PDF</a>
+  {% endif %}
+</div>
 
 {% if is_opening %}
 {# The soft lock, said out loud. Editing a conversion entry is allowed — the
@@ -136,6 +141,17 @@
 </div>
 </div>
 
+{#- v189 — who did this, on the transaction itself. -#}
+<div style="margin-top:14px;font-size:12px">
+  <b>Who</b> —
+  {% if authors and authors.posted_by %}posted by <b style="font-family:var(--mono)">{{ authors.posted_by }}</b> {{ authors.created_at }}{% else %}posted before the audit log started{% endif %}{% if authors and authors.changed_by %}; last changed by <b style="font-family:var(--mono)">{{ authors.changed_by }}</b> {{ authors.changed_at }}{% endif %}.
+  {% if history %}
+  <div style="margin-top:4px;font-family:var(--mono);font-size:11px;color:var(--muted)">
+    {% for h in history %}<div>{{ h.at }}  <b style="color:var(--text)">{{ h.initials or '--' }}</b> {{ h.door }}  {{ h.summary }}</div>{% endfor %}
+  </div>
+  {% endif %}
+</div>
+
 <form id="deleteForm" method="post" action="{{ url_for('delete_transaction', txn_id=txn.id) }}" style="display:none">
   {% if is_opening %}<input type="hidden" name="confirm_opening" value="1">{% endif %}
   <input type="hidden" name="return_to" value="{{ return_to }}">
@@ -227,7 +243,7 @@
       const r = await fetch('/api/account-search?q=' + encodeURIComponent(q));
       const accts = await r.json();
       dd.innerHTML = accts.map((a,i) =>
-        `<div data-n="${a.name}" style="padding:3px 6px;cursor:pointer;font-size:11px;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${a.name}</b><span style="color:var(--muted)">${a.description||''}</span></div>`
+        `<div data-n="${esc(a.name)}" style="padding:3px 6px;cursor:pointer;font-size:11px;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${esc(a.name)}</b><span style="color:var(--muted)">${esc(a.description)}</span></div>`
       ).join('');
       ahi = -1;
       dd.style.display = accts.length > 0 ? 'block' : 'none';

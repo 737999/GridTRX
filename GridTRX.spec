@@ -1,0 +1,63 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller specification for GridTRX standalone desktop application."""
+
+a = Analysis(
+    ['run.py'],
+    pathex=['.'],
+    binaries=[],
+    datas=[('templates', 'templates')],
+    hiddenimports=[
+        'app',
+        'models',
+        'pdf_reports',
+        'gifi',
+        'flask',
+        'werkzeug',
+        'werkzeug.routing',
+        'werkzeug.serving',
+        'jinja2',
+        'markupsafe',
+        'itsdangerous',
+        'click',
+        'reportlab',
+        'reportlab.pdfgen',
+        'reportlab.pdfgen.canvas',
+        'reportlab.pdfbase',
+        'reportlab.pdfbase.pdfmetrics',
+        'reportlab.pdfbase.ttfonts',
+        'reportlab.platypus',
+        'reportlab.lib.pagesizes',
+        'reportlab.lib.colors',
+        'pypdf',
+        'openpyxl',
+        'xlrd',
+    ],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=['tkinter.test', 'unittest', 'pytest'],
+    noarchive=False,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name='GridTRX',
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=True,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=True,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

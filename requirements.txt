@@ -1,2 +1,9 @@
-flask
-mcp
+# GridTRX third-party Python packages.
+# The CLI runs on the Python standard library only; install these for the
+# interfaces and export features you use. Nothing is installed at runtime.
+flask>=3.0        # Browser UI (run.py)
+mcp>=1.0          # MCP server for AI agents (mcp_server.py)
+reportlab>=4.0    # PDF statements and reports
+pypdf>=4.0        # Working-paper PDF utilities
+openpyxl>=3.1     # .xlsx bank exports and spreadsheet imports
+xlrd>=2.0         # .xls bank exports

@@ -10,12 +10,17 @@ Usage:
     pip install mcp
     GRIDTRX_WORKSPACE=~/clients python mcp_server.py
 """
+from typing import Optional
 import sys, os, csv
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from datetime import datetime, timedelta
 from mcp.server.fastmcp import FastMCP
 import models
+
+# v189 — this door is an AGENT, always. It may name itself (GRID_AGENT in the
+# server's environment, e.g. "Claude"); it can never be a person.
+models.act_as(os.environ.get('GRID_AGENT', ''), models.ROLE_AI, 'mcp')
 
 mcp = FastMCP("GridTRX", instructions="""Double-entry accounting engine.
 
@@ -253,36 +258,6 @@ def run_procedure(db_path: str, name: str, as_of: str, output_path: str,
             "bytes": len(pdf), "suggested_name": filename, "contains": note}
 
 
-def _import_landed(result, what):
-    """An import that posted NOTHING is a failure, not a result.
-
-    It used to return quietly — posted: 0, skipped: 5, reasons in a list nobody
-    was obliged to read — and every later call failed for reasons that made no
-    sense. Worse, check_books then pronounced the empty books SOUND, because
-    empty books have nothing wrong with them. The whole job could finish and
-    print a confident, entirely blank year-end package.
-
-    So: nothing landed = raise, and say WHY, in the reason's own words, with the
-    fix named."""
-    if result.get('rows_processed', 0) and not result.get('posted', 0):
-        reasons, seen = [], set()
-        for e in result.get('errors', []) or []:
-            r = (e.get('reason') if isinstance(e, dict) else str(e)) or ''
-            if r and r not in seen:
-                seen.add(r); reasons.append(r)
-        why = '; '.join(reasons[:4]) or 'no reason recorded'
-        fix = ''
-        if any('after fiscal year end' in r.lower() for r in reasons):
-            fix = (" These rows are dated AFTER the year-end this file is working on. "
-                   "Check get_info()['working_year_end'] — if you are meant to be doing a "
-                   "later year, move it with set_fiscal_settings(working_year_end=...) "
-                   "and import again. Do not silently drop the rows.")
-        raise ValueError(
-            f"{what}: {result['rows_processed']} row(s) read and NOTHING was posted. "
-            f"Reason: {why}.{fix}")
-    return result
-
-
 @mcp.tool()
 def create_books(db_path: str, company_name: str, business_type: str,
                  fiscal_year_end: str) -> dict:
@@ -354,27 +329,38 @@ def create_books(db_path: str, company_name: str, business_type: str,
 
 
 @mcp.tool()
-def export_writeup(db_path: str, out_path: str = "") -> dict:
-    """Export the write-up handoff for the working-paper program (Willy).
+def export_writeup(db_path: str, out_path: str = "", as_at: str = "") -> dict:
+    """Export a write-up / working-paper handoff JSON snapshot.
 
-    Writes ONE JSON file: current + prior fiscal year fully itemized (so the
-    write-up agent can compare this year's postings against last year's),
-    FIVE fiscal years of per-account comparatives (balance at each year-end
-    + activity within each year), the chart with leadsheet codes, the
-    statement layouts, and the check_books verdict the write-up program's
-    front-door gate reads. Requires the fiscal year to be set.
+    Writes ONE JSON file: current + prior fiscal year fully itemized (so a
+    working-paper tool or agent can compare this year's postings against last
+    year's), FIVE fiscal years of per-account comparatives (balance at each
+    year-end + activity within each year), the chart with its leadsheet letters
+    and GIFI codes, the statement layouts, and the check_books verdict.
+    Requires the fiscal year to be set.
 
-    out_path: where to write; default <Company>_<FY>_writeup.json beside the
-    books. Returns the meta block + where it was written.
+    out_path: where to write (must be inside GRIDTRX_WORKSPACE); default
+    <Company>_<FY>_writeup.json beside the books. Returns the meta block +
+    where it was written.
+
+    as_at: 'YYYY-MM-DD', one of the book's own year ends on or before its
+    working year end. Reads that EARLIER year of the same perpetual book:
+    window, comparatives and printed figures all anchor on it. Read-only;
+    meta.fiscal_year is the year exported, meta.working_fiscal_year the
+    book's own, meta.lock_date the book's real lock. Refused otherwise.
     """
     import json as _json
     _init(db_path)
-    payload = models.export_writeup()
+    if out_path:
+        out_path = _check_path(out_path, "out_path")
+    payload = models.export_writeup(as_at=as_at or None)
     if not out_path:
         safe = payload['meta']['company_name'].replace(' ', '_')[:40]
-        out_path = os.path.join(
-            os.path.dirname(models.get_db_path()),
-            f"{safe}_{payload['meta']['fiscal_year']}_writeup.json")
+        out_path = _check_path(
+            os.path.join(
+                os.path.dirname(models.get_db_path()),
+                f"{safe}_{payload['meta']['fiscal_year']}_writeup.json"),
+            "out_path")
     with open(out_path, 'w') as f:
         _json.dump(payload, f, indent=1)
     return {"written": out_path, "meta": payload['meta'],
@@ -441,6 +427,31 @@ def clear_lock(db_path: str, confirm: str) -> dict:
 
 
 @mcp.tool()
+def restore_backup(db_path: str, snapshot: str = "", confirm: str = "") -> dict:
+    """List these books' snapshots (no snapshot given), or put one back.
+
+    THE OPERATOR'S CALL, NEVER YOURS. Restoring throws the books back to the
+    snapshot's moment: everything after it leaves the books (it is kept, moved
+    to backups/before-restore-<time>/ with its -wal/-shm, never deleted). Only
+    restore after a human has said to, and pass their words as `confirm` (must
+    say 'restore'). Works on books too damaged to open. Never copy a snapshot
+    over books.db yourself: a leftover books.db-wal is replayed onto the copy."""
+    resolved = _check_path(db_path, "books")
+    if not snapshot.strip():
+        return {"snapshots": [os.path.basename(p) for p in models.list_backups(resolved)]}
+    if 'restore' not in (confirm or '').lower():
+        raise ValueError(
+            "restore_backup needs the operator's go-ahead — pass "
+            "confirm='restore it'. Ask them first, and say which snapshot and "
+            "what it would undo.")
+    r = models.restore_backup(resolved, snapshot.strip())
+    global _initialized_db
+    _initialized_db = None          # the next call opens the restored books
+    return {"restored_from": r["from"], "replaced_books_kept_in": r["set_aside"],
+            "moved": r["moved"]}
+
+
+@mcp.tool()
 def list_accounts(db_path: str, query: str = "") -> list[dict]:
     """List all accounts in the chart of accounts. Optionally filter by name/description with query."""
     _init(db_path)
@@ -461,18 +472,88 @@ def list_accounts(db_path: str, query: str = "") -> list[dict]:
 
 
 @mcp.tool()
-def set_gifi(db_path: str, account_name: str, gifi_code: str) -> dict:
-    """Set the GIFI code on an account. Code must be a valid CRA GIFI code.
-    Use list_gifi_codes to see available codes. Pass empty string to clear."""
+def set_gifi(db_path: str, account_name: str, gifi_code: str,
+             gifi_code_else: Optional[str] = None) -> dict:
+    """Set the CRA GIFI code on a POSTING account (a total takes none: its
+    figure is the sum of the codes under it). The code must be on the CRA's
+    list (RC4088, all 766 items; list_gifi_codes searches it) and not a CRA
+    total such as 2599 or 9368. PRECEDENCE: if the prior-year T2 is available,
+    use the code it used for the account (load_gifi_map). Otherwise the exact
+    item, else the most appropriate, else the block's generic item; if unsure
+    leave it uncoded and ask: an uncoded account is a question, a wrong code
+    files. Empty clears (both codes).
+
+    gifi_code_else: the other half of an asset/liability pair, for a balance
+    that can sit on either side: due to (from) a related company 1403/2860,
+    shareholder loan 2781/1301, bank in overdraft 1000/2600. The export files
+    a debit balance on the asset code, a credit on the liability code.
+    Omit it to leave it unchanged; "" removes it."""
     _init(db_path)
-    models.set_gifi(account_name, gifi_code)
-    desc = models.GIFI_CODES.get(gifi_code, '') if gifi_code else ''
-    return {"account": account_name, "gifi_code": gifi_code, "gifi_description": desc}
+    code = models.set_gifi(account_name, gifi_code,
+                           gifi_code_else=None if not gifi_code else gifi_code_else)
+    acct = models.get_account_by_name(account_name)
+    alt = (acct['gifi_code_else'] or '') if acct else ''
+    desc = models.GIFI_CODES.get(code, '') if code else ''
+    return {"account": account_name, "gifi_code": code, "gifi_description": desc,
+            "gifi_code_else": alt}
+
+
+@mcp.tool()
+def load_gifi_map(db_path: str, rows: list[list[str]]) -> dict:
+    """Apply a GIFI mapping in one step, all or nothing — normally the
+    prior-year T2's codes, which take precedence over a fresh choice.
+    rows: [account, code] or [account, code, else_code]; account is the name,
+    or the account_number when no name matches. One bad row refuses the whole
+    map and names every problem. A row with no else code keeps the account's
+    existing pair."""
+    _init(db_path)
+    return models.load_gifi_map(rows)
+
+
+@mcp.tool()
+def interco_link(db_path: str, account_name: str, book: str, their_account: str) -> dict:
+    """Link a due to (from) a related company to the matching account in that
+    company's books. book = its client ID (e.g. ACME001, found in the
+    library by a folder named "... (ID)"), its folder, or its books.db. The
+    other books are only ever read (and must reside inside GRIDTRX_WORKSPACE).
+    Convention: one account per related company, described
+    "Due to (from) <company>"."""
+    _init(db_path)
+    target_path = models.find_book(book)
+    _check_path(target_path, "interco book")
+    return models.link_interco(account_name, book, their_account)
+
+
+@mcp.tool()
+def interco_reconcile(db_path: str, account_name: str = "", as_of: str = "") -> list[dict]:
+    """Check linked intercompany accounts against the related company's books:
+    the two balances must be equal and opposite. Entries matched to the
+    opposite entry within 7 days; unmatched_ours / unmatched_theirs are the
+    reconciling items (in transit, or missing on one side). Amounts in cents,
+    debit positive."""
+    _init(db_path)
+    with models.get_db() as db:
+        sql = "SELECT interco_book FROM accounts WHERE COALESCE(interco_book,'') != ''"
+        args = []
+        if account_name:
+            sql += " AND name = ? COLLATE NOCASE"
+            args.append(account_name)
+        for row in db.execute(sql, args).fetchall():
+            try:
+                p = models.find_book(row["interco_book"])
+            except ValueError:
+                continue
+            _check_path(p, "interco book")
+    return models.interco_reconcile(account_name or None, as_of or None)
 
 
 @mcp.tool()
 def list_gifi_codes(db_path: str, query: str = "") -> list[dict]:
-    """List available GIFI codes. Optionally filter by code or description."""
+    """Search the CRA's GIFI list (RC4088 Rev. 23, all 766 items) by code or
+    words. Each hit says whether it is a CRA total (never for an account) and
+    the generic item of its block — the safe choice when nothing more
+    specific is an honest match."""
+    import gifi as _g
     _init(db_path)
     results = []
     for code, desc in sorted(models.GIFI_CODES.items()):
@@ -480,7 +561,9 @@ def list_gifi_codes(db_path: str, query: str = "") -> list[dict]:
             q = query.lower()
             if q not in code and q not in desc.lower():
                 continue
-        results.append({"code": code, "description": desc})
+        results.append({"code": code, "description": desc,
+                        "cra_total": code in _g.TOTALS,
+                        "generic": _g.generic_of(code) or ""})
     return results
 
 
@@ -500,11 +583,23 @@ def gifi_export(db_path: str, date_from: str = "", date_to: str = "",
                 output_path: str = "") -> dict:
     """Export GL balances rolled up by GIFI code for T2 S100/S125.
 
-    Returns schedule_100 (balance sheet), schedule_125 (income statement),
-    and t2engine_input (ready for T2Engine gifi.json).
+    Balance sheet items are balances AT date_to; income items are the period
+    date_from..date_to (defaults: the fiscal year ending date_to, and the
+    working year-end). Retained earnings (3600, and 3660/3680/3849) is
+    computed. REFUSED, naming each account, while any account with a balance
+    has no usable code — fix with set_gifi and run again.
 
-    If output_path is provided, writes the t2engine_input as a JSON file
-    that can be passed directly to: python3 t2engine.py oneshot <gifi.json> ...
+    Returns schedule_100 (balance sheet), schedule_125 (income statement),
+    gifi_json (whole-dollar {gifi_code: dollars} map), and rounding. Whole dollars
+    (each entry's 'filed') are anchored on retained earnings: 3849 = 3600 =
+    the book's RE rounded once, 3680 = 3849 - 3660 - schedule items; every
+    other item rounds once, half up. The plugs that make both schedules foot
+    are in 'rounding' ({gifi, dollars, why}): S125 to service charges (8710,
+    else 8715, else 9805), S100 to the biggest cash line. Money in a suspense
+    account refuses the export, coded or not.
+
+    If output_path is provided, writes the gifi_json map as a JSON file
+    ready for downstream T2/GIFI filing tools.
     """
     _init(db_path)
     result = models.gifi_export(date_from or None, date_to or None)
@@ -513,7 +608,7 @@ def gifi_export(db_path: str, date_from: str = "", date_to: str = "",
         import json
         output_path = _check_path(output_path, "output_path")
         company = models.get_meta('company_name', '')
-        t2_data = dict(result['t2engine_input'])
+        t2_data = dict(result['gifi_json'])
         t2_data['_comment'] = f'{company} - {result["period"]}'
         with open(output_path, 'w') as f:
             json.dump(t2_data, f, indent=2)
@@ -565,9 +660,11 @@ def get_ledger(
         date_from=date_from or None,
         date_to=date_to or None,
     )
+    pins = {p["line_id"]: p for p in models.get_pins(acct["id"])}
     return [
         {
             "txn_id": e["txn_id"],
+            "line_id": e["line_id"],
             "date": e["date"],
             "reference": e["reference"],
             "description": e["description"],
@@ -577,6 +674,8 @@ def get_ledger(
             "running_balance_formatted": models.fmt_amount(e["running_balance"]),
             "cross_accounts": e["cross_accounts"],
             "reconciled": bool(e["reconciled"]),
+            "reconciled_tag": "" if e["reconciled"] in (0, 1, None, "") else str(e["reconciled"]),
+            "pin": _pin_out(pins[e["line_id"]]) if e["line_id"] in pins else None,
         }
         for e in entries
     ]
@@ -644,7 +743,7 @@ def generate_report(
     result = []
     for item_dict, amount in items:
         entry = {
-            "description": item_dict.get("description") or item_dict.get("acct_name") or "",
+            "description": item_dict.get("description") or item_dict.get("acct_desc") or "",
             "item_type": item_dict.get("item_type", ""),
             "indent": item_dict.get("indent", 0),
             "amount_cents": amount,
@@ -680,6 +779,7 @@ def get_transaction(db_path: str, txn_id: int) -> dict:
             }
             for l in lines
         ],
+        "authors": models.txn_authors(txn_id),
     }
 
 
@@ -687,7 +787,9 @@ def get_transaction(db_path: str, txn_id: int) -> dict:
 def search_transactions(
     db_path: str, query: str, limit: int = 100
 ) -> list[dict]:
-    """Search transactions by description, reference, or account name."""
+    """Search transactions by description, reference, or account name, newest
+    first. limit 0 = every match. Capped at `limit` (default 100): when the
+    list comes back exactly `limit` long, call again with limit 0 to be sure."""
     _init(db_path)
     rows = models.search_transactions(query, limit=limit)
     return [
@@ -766,7 +868,8 @@ def get_info(db_path: str) -> dict:
 
 @mcp.tool()
 def set_fiscal_settings(db_path: str, working_year_end: str = "", ceiling_mode: str = "",
-                        lock_date: str = "", company_name: str = "") -> dict:
+                        lock_date: str = "", company_name: str = "",
+                        reopen_confirm: str = "") -> dict:
     """Set the book's fiscal dates. Omitted/blank arguments keep their current value.
 
     working_year_end  YYYY-MM-DD — the year-end being WORKED ON (what the
@@ -776,7 +879,13 @@ def set_fiscal_settings(db_path: str, working_year_end: str = "", ceiling_mode: 
                       'next' posting stays open one year past it, for a file
                              that needs following-year transactions while this
                              year-end is still being worked on.
-    lock_date         YYYY-MM-DD, or the string 'none' to clear it.
+    lock_date         YYYY-MM-DD, or the string 'none' to clear it. Moving it
+                      FORWARD is free. Moving it BACK or clearing it reopens a
+                      closed period — THE OPERATOR'S CALL, NEVER YOURS: it is
+                      refused unless reopen_confirm carries their go-ahead
+                      (must say 'reopen'), and it is recorded; check_books
+                      reports the reopened window from then on.
+    company_name      the name printed on every statement.
 
     The ceiling is DERIVED from these — it is never keyed directly. It will not
     be set behind postings that already exist; the call is refused instead."""
@@ -786,7 +895,12 @@ def set_fiscal_settings(db_path: str, working_year_end: str = "", ceiling_mode: 
         company_name=company_name or None,
         working_ye=working_year_end or None,
         ceiling_mode=ceiling_mode or None,
-        lock_date=lock)
+        lock_date=lock, reopen=_reopen_ok(reopen_confirm), via='mcp')
+
+
+def _reopen_ok(confirm):
+    """The operator's go-ahead to move the lock back, relayed by the agent."""
+    return 'reopen' in (confirm or '').lower()
 
 
 @mcp.tool()
@@ -931,7 +1045,35 @@ def set_leadsheet(db_path: str, account_name: str, code: str) -> dict:
     empty clears). Mirrors GIFI mapping — a practice-convention grouping."""
     _init(db_path)
     models.set_leadsheet(account_name, code)
-    return {"account": account_name, "leadsheet": (code or "").strip()}
+    # What was SAVED (upper-cased), not what was typed.
+    return {"account": account_name,
+            "leadsheet": models.get_account_by_name(account_name)["leadsheet"] or ""}
+
+
+@mcp.tool()
+def chart_classification(db_path: str) -> dict:
+    """Every posting account with its two classifications side by side: the
+    lead-sheet letter (which working paper) and the GIFI code (which T2 line),
+    grouped by the first report each account is on, then the accounts no
+    report places (the browser's Chart, the CLI's `leadsheet`). Set them
+    together with set_leadsheet / set_gifi so each checks the other.
+    balance = dollars as the statement shows it (BS at the working year-end, IS
+    for the working year). needs_code = money in it, no GIFI code, not
+    suspense (check_books' rule; gifi_export refuses until it is coded);
+    bad_code = a code the T2 cannot use."""
+    _init(db_path)
+    ch = models.chart_classification()
+    return {"sections": [{"title": s["title"], "report": s["report"],
+                          "accounts": [{"account": r["name"], "description": r["description"],
+                                        "statement": r["type"], "balance": r["balance"] / 100,
+                                        "leadsheet": r["leadsheet"], "gifi_code": r["gifi_code"],
+                                        "gifi_code_else": r["gifi_code_else"],
+                                        "gifi_title": r["gifi_title"],
+                                        "needs_code": r["need"], "bad_code": r["bad"]}
+                                       for r in s["rows"]]}
+                         for s in ch["sections"]],
+            "accounts": ch["accounts"], "needs_code": ch["need"], "bad_code": ch["bad"],
+            "without_gifi": ch["uncoded"], "without_leadsheet": ch["no_leadsheet"]}
 
 
 @mcp.tool()
@@ -964,6 +1106,8 @@ def add_workpaper(db_path: str, ref: str, description: str = "",
     custom); blank or unknown → the Engagement File root. Grid stores links
     only — the document itself stays in the client folder."""
     _init(db_path)
+    if path.strip():
+        _check_path(models.wp_resolve(path), "workpaper path")
     fid = None
     if folder.strip():
         for f in models.list_wp_folders():
@@ -1025,6 +1169,205 @@ def backup_books(db_path: str) -> dict:
             "keep_newest": models.BACKUP_KEEP}
 
 
+@mcp.tool()
+def reconcile_summary(db_path: str, account_name: str) -> dict:
+    """Reconciliation position for one account — the three figures a bank rec turns on.
+
+    book_balance is what the books say. cleared_balance is the total of lines
+    marked reconciled. uncleared is the difference — the outstanding items that
+    must explain the gap between the book balance and the statement balance.
+
+    A rec is DONE when: statement balance + outstanding deposits - outstanding
+    cheques = book balance. This tool gives you the book side; the statement is
+    source data you read from the document."""
+    _init(db_path)
+    acct = models.get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: {account_name}")
+    s = models.get_reconcile_summary(acct["id"])
+    return {
+        "account": acct["name"],
+        "description": acct["description"],
+        "book_balance_cents": s["book_balance"],
+        "book_balance_formatted": models.fmt_amount(s["book_balance"]),
+        "cleared_balance_cents": s["cleared_balance"],
+        "cleared_balance_formatted": models.fmt_amount(s["cleared_balance"]),
+        "uncleared_cents": s["uncleared"],
+        "uncleared_formatted": models.fmt_amount(s["uncleared"]),
+    }
+
+
+@mcp.tool()
+def cleared_items(db_path: str, account_name: str, date_from: str = "",
+                  date_to: str = "") -> dict:
+    """The CLEARED list — every line on this account marked reconciled, each
+    with its line_id and tag (the statement date it cleared on; '' = a plain
+    tick with no statement). Feed the ids to reconcile_lines(reopen=True) to
+    take ticks off."""
+    _init(db_path)
+    acct = models.get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: {account_name}")
+    rows = models.cleared_lines(acct["id"], date_from or None, date_to or None)
+    return {"account": acct["name"], "count": len(rows),
+            "total_cents": sum(r["amount"] for r in rows),
+            "untagged": sum(1 for r in rows if not r["tag"]), "items": rows}
+
+
+@mcp.tool()
+def uncleared_items(db_path: str, account_name: str, as_of_date: str = "") -> dict:
+    """The outstanding list — every line on this account NOT marked reconciled.
+
+    This is the body of the bank reconciliation working paper: what the books
+    show that the statement does not. Feed it the year end (or statement date)
+    as as_of_date. Each row carries its line_id, which is what reconcile_lines
+    takes once you have matched it to the statement."""
+    _init(db_path)
+    acct = models.get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: {account_name}")
+    entries = models.get_ledger(acct["id"], date_to=as_of_date or None)
+    out, total = [], 0
+    for e in entries:
+        if e["reconciled"]:
+            continue
+        total += e["amount"]
+        out.append({
+            "line_id": e["line_id"],
+            "txn_id": e["txn_id"],
+            "date": e["date"],
+            "reference": e["reference"],
+            "description": e["description"],
+            "amount_cents": e["amount"],
+            "amount_formatted": models.fmt_amount(e["amount"]),
+            "cross_accounts": e["cross_accounts"],
+        })
+    return {
+        "account": acct["name"],
+        "as_of": as_of_date or "(all dates)",
+        "count": len(out),
+        "total_cents": total,
+        "total_formatted": models.fmt_amount(total),
+        "items": out,
+    }
+
+
+@mcp.tool()
+def learn_rules_from_history(db_path: str, source_account: str = "",
+                             date_from: str = "", date_to: str = "",
+                             min_count: int = 3, min_share: float = 0.80,
+                             limit: int = 200, include_weak: bool = False) -> dict:
+    """Mine posted history for description -> account patterns and PROPOSE import rules.
+
+    "Look at what we did last year and copy it." If PETROCAN always went to
+    EX.FUEL, that is a rule. Run this on a converted book or a previous
+    accountant's GL BEFORE importing a new year — it is what turns a fresh CSV
+    into posted books instead of four hundred suspense rows.
+
+    source_account: a bank account — mine its transactions, the target is the
+    other side. Omitted, the target is whichever side is on the income
+    statement. Two-line transactions only; anything ambiguous is skipped and
+    counted, never guessed at.
+
+    THIS WRITES NOTHING. Every proposal carries its count, its share, and the
+    COMPETING accounts it also went to. Show the operator the ones that matter,
+    let them accept, then call create_rules_from_history with what they approved.
+    A proposal marked covered_by_existing is already handled — do not re-add it."""
+    _init(db_path)
+    return models.learn_rules_from_history(
+        source_account=source_account.strip() or None,
+        date_from=date_from.strip() or None,
+        date_to=date_to.strip() or None,
+        min_count=min_count, min_share=min_share, limit=limit,
+        include_weak=include_weak)
+
+
+@mcp.tool()
+def save_tax_code(db_path: str, code: str, rate_percent: float, paid_account: str = "",
+                  collected_account: str = "", description: str = "",
+                  auto_create: bool = False) -> dict:
+    """Add or change a tax code (G5, H13, TX, VAT, E). Tax on a rule's rows is
+    split from its code: tax = gross x rate / (100 + rate), to paid_account on a
+    purchase and collected_account on a sale. Pass auto_create=True to
+    automatically create any new tax liability account on the Balance Sheet."""
+    _init(db_path)
+    c = models.save_tax_code(code, description, rate_percent, collected_account, paid_account,
+                             auto_create=auto_create)
+    tc = models.get_tax_code(c)
+    return {"code": c, "rate_percent": tc["rate_percent"],
+            "paid_account": tc["paid_account"] or "GST.IN",
+            "collected_account": tc["collected_account"] or "GST.OUT"}
+
+
+@mcp.tool()
+def delete_tax_code(db_path: str, code: str) -> dict:
+    """Delete a tax code. Refused while an import rule uses it."""
+    _init(db_path)
+    models.delete_tax_code(code)
+    return {"deleted": code.upper()}
+
+
+@mcp.tool()
+def decline_openings(db_path: str) -> dict:
+    """A brand-new client with no history: record that there are no opening
+    balances, so check_books stops asking for them. They can still be posted
+    later with post_opening_balances."""
+    _init(db_path)
+    models.decline_openings()
+    return {"openings": models.openings_state()["status"]}
+
+
+@mcp.tool()
+def get_state(db_path: str) -> dict:
+    """Where these books stand, in ONE call: company, working year-end, ceiling,
+    lock date, opening balances, every suspense account with money in it, every
+    reconciled account's uncleared lines, the last import, and check_books'
+    errors and outstanding items (check.ok is False while any error stands).
+    Read this before deciding your next move; amounts are cents (+ debit)."""
+    _init(db_path)
+    return models.state_snapshot()
+
+
+@mcp.tool()
+def post_batch(db_path: str, entries: list[dict], dry_run: bool = False) -> dict:
+    """Post many entries in ONE transaction, tagged as one batch: all or nothing.
+    Use this instead of calling post_transaction in a loop.
+
+    entries: [{"date": "2025-03-01", "reference": "R1", "description": "Rent",
+               "lines": [{"account": "EX.RENT", "cents": 150000},
+                         {"account": "BANK.CHQ", "cents": -150000}]}, ...]
+    cents are whole cents, + debit / - credit. Every entry must balance and pass
+    the same rules as post_transaction (lock, ceiling, no total accounts). One
+    bad entry refuses them all, naming it; nothing is posted. dry_run = check
+    everything, post nothing. delete_import_batch removes the batch whole.
+    Returns {batch, txn_ids, posted, dry_run}."""
+    _init(db_path)
+    return models.post_entries(entries, dry_run=dry_run)
+
+
+@mcp.tool()
+def list_import_batches(db_path: str, limit: int = 10) -> list[dict]:
+    """Recent import batches, newest first — enough context to recognize one before undoing it.
+
+    Every import is tagged as a single batch so it can be removed whole. Read
+    this before delete_import_batch and report the match to the operator: an
+    import is identified by its date span, transaction count and main account,
+    never by a guessed id."""
+    _init(db_path)
+    return [
+        {
+            "batch_id": b["batch_id"],
+            "txn_count": b["txn_count"],
+            "date_from": b["date_from"],
+            "date_to": b["date_to"],
+            "imported_at": b["imported_at"],
+            "main_account": b["main_account"],
+            "reconciled_count": b["reconciled_count"],
+        }
+        for b in models.list_import_batches(limit=limit)
+    ]
+
+
 # ═══════════════════════════════════════════════════════════════════
 # WRITE TOOLS
 # ═══════════════════════════════════════════════════════════════════
@@ -1075,31 +1418,31 @@ def add_account(
     report_name: str = "",
     after_account: str = "",
     total_to: str = "",
+    account_number: str = "",
+    gifi_code: str = "",
 ) -> dict:
-    """Add a new posting account. normal_balance is 'D' (debit-normal) or 'C' (credit-normal).
+    """Add a new posting account AND place it on a report, in one step.
 
-    Optionally place it on a report in the same call by providing report_name.
-    Use after_account and/or total_to to control positioning (see add_to_report).
+    normal_balance is 'D' (debit-normal) or 'C' (credit-normal). report_name is
+    required ('BS', 'IS', ...). Place it with after_account (it rolls into the
+    same total as that neighbour unless total_to says otherwise) and/or total_to
+    (the total account it rolls into). A placement that would roll into nothing
+    is refused, and then the account is not created either.
+    account_number carries the source chart's number (optional).
+
+    gifi_code: the CRA GIFI code the T2 files this account on. Best practice
+    is to give one at creation (list_gifi_codes to search): the exact item,
+    else the most appropriate, else the block's generic item — never a guess.
+    Left blank, the account takes its group's code only when every account in
+    that group shares one (a customer sub-ledger); otherwise it stays uncoded
+    and check_books names it. The returned gifi_code is what it ended up with.
     """
     _init(db_path)
-    if normal_balance not in ("D", "C"):
-        raise ValueError("normal_balance must be 'D' or 'C'")
-    if not report_name:
-        raise ValueError(
-            "Posting accounts must be placed on a report. "
-            "Specify report_name (e.g. 'BS' or 'IS')."
-        )
-    account_id = models.add_account(name, normal_balance, description)
-    result = {"account_id": account_id, "name": name}
-
-    if report_name:
-        placement = _place_on_report(report_name, name, after_account, total_to,
-                                     indent=2, description="")
-        result["report_item_id"] = placement["item_id"]
-        result["report"] = placement["report"]
-        result["position"] = placement["position"]
-
-    return result
+    r = models.add_account_placed(name, normal_balance, description, report_name,
+                                  after_account, total_to, account_number, gifi_code)
+    return {"account_id": r["account_id"], "name": r["name"],
+            "report_item_id": r["report_item_id"], "report": r["report"],
+            "total_to": r["total_to"], "gifi_code": r["gifi_code"]}
 
 
 @mcp.tool()
@@ -1109,81 +1452,162 @@ def add_to_report(
     account_name: str,
     after_account: str = "",
     total_to: str = "",
-    indent: int = 2,
+    indent: Optional[int] = None,
     description: str = "",
 ) -> dict:
     """Place an existing account on a report (BS, IS, etc.).
 
-    Positioning (in priority order):
-      1. after_account — insert after this account on the report
-      2. total_to — insert after the last item that rolls up to this total
-      3. Neither — append to end of report
+    Positioning:
+      1. after_account — directly below this account (or line:<id> from
+         report_lines); rolls into the SAME total as that neighbour (and takes
+         its indent) unless total_to / indent are given
+      2. total_to only — after the last line already rolling into that total,
+         or directly above it if it has nothing in it yet
+      3. Neither — refused: a line must say where it rolls
+
+    A total account goes on as a total line, on one report only.
 
     Args:
-        report_name: Report name ('BS', 'IS', etc.)
+        report_name: Report name ('BS', 'IS', etc.) — exact
         account_name: Account to place on the report
         after_account: Insert after this account on the report
-        total_to: Account name this item rolls up into (sets total_to_1)
-        indent: Indentation level (default 2)
+        total_to: Total account this line rolls up into (sets total_to_1)
+        indent: Indentation level (default: the neighbour's, else 2)
         description: Override display text (default: uses account description)
     """
     _init(db_path)
-    return _place_on_report(report_name, account_name, after_account, total_to,
-                            indent, description)
+    return models.place_account(report_name, account_name, after_account, total_to,
+                                indent, description)
 
 
-def _place_on_report(report_name, account_name, after_account, total_to,
-                     indent, description):
-    """Shared logic for placing an account on a report."""
-    report = models.find_report_by_name(report_name)
-    if not report:
-        raise ValueError(f"Report not found: {report_name}")
+@mcp.tool()
+def move_on_report(db_path: str, report_name: str, account_name: str,
+                   after_account: str = "", total_to: str = "") -> dict:
+    """Move an account's EXISTING line on a report to sit directly after
+    another line (an account, or line:<id> from report_lines), rolling into that
+    neighbour's total (and indent), or into total_to, which may be empty so far.
 
-    acct = models.get_account_by_name(account_name)
-    if not acct:
-        raise ValueError(f"Account not found: {account_name}")
+    Layout only: no posting moves, every balance stays; only the totals the
+    line rolls into change. Refused, nothing changed, when either account is
+    not on the report, the line is a total, it also rolls into a second
+    total, or the move would leave a new report-chain error.
 
-    report_id = report["id"]
-    items = models.get_report_items(report_id)
-    position = None
-    total_to_1 = total_to
+    Returns: account, report, was/now ({total_to, after, indent}), validate
+    (new report-check items; empty = clean), totals_moved.
+    """
+    _init(db_path)
+    return models.move_account_line(report_name, account_name, after_account, total_to)
 
-    if after_account:
-        # Find the after_account's position on this report
-        found = False
-        for item in items:
-            if item["acct_name"] == after_account:
-                position = item["position"] + 5
-                found = True
-                break
-        if not found:
-            raise ValueError(
-                f"after_account '{after_account}' not found on report {report_name}")
-    elif total_to:
-        # Verify total_to account exists
-        tt_acct = models.get_account_by_name(total_to)
-        if not tt_acct:
-            raise ValueError(f"total_to account not found: {total_to}")
-        # Find the last item whose total_to_1 matches
-        last_pos = None
-        for item in items:
-            if item["total_to_1"] == total_to:
-                last_pos = item["position"]
-        if last_pos is not None:
-            position = last_pos + 5
-        # else: fall through to append (position=None → add_report_item appends)
 
-    item_id = models.add_report_item(
-        report_id, "account", description, acct["id"],
-        indent=indent, position=position, total_to_1=total_to_1,
-    )
+@mcp.tool()
+def report_lines(db_path: str, report_name: str) -> dict:
+    """Every line on a report, in order, with the id the line tools take: kind
+    (heading, rule, blank, account, total), account, text, rolls_into."""
+    _init(db_path)
+    return models.report_lines(report_name)
 
-    return {
-        "item_id": item_id,
-        "report": report_name,
-        "account": account_name,
-        "position": position or "appended",
-    }
+
+@mcp.tool()
+def add_report_line(db_path: str, report_name: str, after: str, text: str = "",
+                    rule: str = "") -> dict:
+    """Add a heading (text), a rule ('single'/'double') or a blank line (neither)
+    directly after a line: an account, or line:<id> from report_lines. Layout only.
+
+    Returns: report, item_id, kind, validate, totals_moved."""
+    _init(db_path)
+    return models.add_report_line(report_name, after, text, rule)
+
+
+@mcp.tool()
+def remove_report_line(db_path: str, report_name: str, line_id: int) -> dict:
+    """Remove a heading, rule or blank line by id. Account lines: delete_account or
+    move_on_report; totals: remove_total. Layout only.
+
+    Returns: report, kind, text, validate, totals_moved."""
+    _init(db_path)
+    return models.remove_report_line(report_name, line_id)
+
+
+@mcp.tool()
+def edit_report_line(db_path: str, report_name: str, line: str, text: str) -> dict:
+    """Set a line's own text: line is an account or an id. Blank clears an account
+    or total line's text, so it reads the account's description. PDF statements
+    print the account's description over this text. Layout only.
+
+    Returns: report, kind, account, was, now, validate, totals_moved."""
+    _init(db_path)
+    return models.edit_report_line(report_name, line, text)
+
+
+@mcp.tool()
+def remove_total(db_path: str, report_name: str, total: str, into: str = "",
+                 unlink: bool = False) -> dict:
+    """Take a total off a report, and the account record goes. With `into`,
+    whatever rolled into it rolls into `into` instead, on every report. With
+    unlink=True, whatever rolled into it simply stops (that one link comes off
+    each line, its other totals stay); refused if a line would be left rolling
+    into nothing. Refused, nothing changed, for a system total, one on another
+    report too, one with transaction lines, a chain that would loop or count a
+    line twice, or a new report-check error. Layout only. One audit row.
+
+    Returns: report, total, into, rolled_into, moved, unlinked, validate,
+    totals_moved."""
+    _init(db_path)
+    return models.remove_total(report_name, total, into, unlink=unlink)
+
+
+@mcp.tool()
+def unlink_total(db_path: str, report_name: str, line: str, total: str) -> dict:
+    """Take ONE total-to link off a line (any line, a total line too): it stops
+    rolling into `total` and keeps every other total it rolls into. `line` is
+    an account or line:<id> from report_lines. Refused, nothing changed, if the
+    line does not roll into `total`, if `total` is the only total it rolls into
+    (it would roll into nothing), or on a new report-check error. Layout only.
+    One audit row.
+
+    Returns: report, account, line_id, unlinked, was, now, validate, totals_moved."""
+    _init(db_path)
+    return models.unlink_total(report_name, line, total)
+
+
+@mcp.tool()
+def delete_report(db_path: str, report_name: str, unlink: bool = False,
+                  apply: bool = False) -> dict:
+    """Delete a report and every line on it; accounts left on no report go with
+    it (none may have postings); an account also on another report keeps its
+    record. unlink=False: deletes at once, refused while a line on another
+    report rolls into an account that lives only on this one. unlink=True: also
+    takes those links off (each line keeps its other totals); NOTHING changes
+    unless apply=True, and the answer is the plan.
+
+    Refused, nothing changed: BS, IS, TRX, AJE; an account with postings that
+    sits only here; a system, control, rule-, tax- or interco-linked account
+    living only here; a line elsewhere left rolling into nothing; ANY figure on
+    another report that would change; a new report-check error. Layout only.
+    One audit row.
+
+    Returns: report, lines, line_kinds, accounts_removed ({account, type,
+    description, gifi_code}), accounts_kept, unlinks ({report, line_id,
+    account, drop, keep}), applied; when applied also validate, totals_moved."""
+    _init(db_path)
+    return models.delete_report(report_name, unlink=unlink, apply=(apply or not unlink))
+
+
+@mcp.tool()
+def delete_account(db_path: str, account_name: str) -> dict:
+    """Remove an EMPTY posting account: its line on every report, then the
+    account record (its GIFI code goes with it).
+
+    Refused, nothing changed, when it has any transaction line in any year,
+    is a total or anything totals to it, is a system account or the AR/AP
+    control, an import rule or tax code posts to it, or it carries an
+    intercompany link.
+
+    Returns: account, description, gifi_code, lines (each {report,
+    description, total_to}), validate (new report-check items; empty = clean).
+    """
+    _init(db_path)
+    return models.delete_account(account_name)
 
 
 @mcp.tool()
@@ -1358,10 +1782,7 @@ def add_rule(
 ) -> dict:
     """Add a CSV import rule. Transactions matching keyword are auto-posted to account_name."""
     _init(db_path)
-    # Verify the target account exists
-    acct = models.get_account_by_name(account_name)
-    if not acct:
-        raise ValueError(f"Account not found: {account_name}")
+    account_name = models.check_rule_target(account_name, tax_code)
     models.save_import_rule(None, keyword, account_name, tax_code, priority)
     # Retrieve the newly created rule to get its ID
     rules = models.get_import_rules()
@@ -1574,183 +1995,127 @@ def import_tb(db_path: str, csv_path: str, date: str = "2025-01-01") -> dict:
     }
 
 
-@mcp.tool()
-def import_csv(db_path: str, csv_path: str, bank_account: str) -> dict:
-    """Import a bank CSV file into the books. Applies import rules to auto-categorize.
+_IMPORT_DOC = """
+    ALL OR NOTHING (v183). The whole file is worked out first; one row that
+    cannot post (bad date, locked or past year-end, a missing account or tax
+    account) refuses the WHOLE file, naming every bad row: nothing is posted.
+    Then it posts as ONE batch (list_import_batches / delete_import_batch).
 
-    CSV format: Date, Description, Amount (or Date, Description, Debit, Credit).
-    Also handles multi-column bank exports (auto-detects columns).
-    Positive amounts = deposits, negative = payments.
-    Unmatched rows go to EX.SUSP (suspense). Review with get_ledger('EX.SUSP').
-    """
+    THE BANK TIE IS THE GATE. expect = the statement's closing balance as the
+    statement shows it ("12,345.67"; money in the bank, or a card's balance
+    owing), checked as at the file's last date (as_of to say otherwise) before
+    anything is committed. No tie = nothing posted, and the error lists the rows
+    that match something already in the books (same date, description, amount):
+    that is how a duplicate shows up. A file with no statement behind it: pass
+    no_expect=True. A bank import needs one of the two.
+
+    dry_run=True does all of it and posts nothing: what WOULD happen, tie included.
+    Returns the summary (amounts in cents): posted, batch, to_suspense,
+    fitid_skipped, zero_skipped, notes, balance, expected, tied, as_of."""
+
+
+def _with_import_doc(f):
+    """Add the shared gate notes BEFORE the tool decorator reads the docstring."""
+    f.__doc__ = (f.__doc__ or '') + _IMPORT_DOC
+    return f
+
+
+def _import_file(db_path, path, account, kind, expect, no_expect, as_of, dry_run):
+    """The one MCP import door: csv / ofx / gl through models.import_bank_rows."""
     _init(db_path)
-
-    csv_path = _check_path(csv_path, "csv_path")
-    if not os.path.exists(csv_path):
-        raise ValueError(f"File not found: {csv_path}")
-
-    bank_acct = models.get_account_by_name(bank_account)
-    if not bank_acct:
-        raise ValueError(f"Bank account not found: {bank_account}")
-
-    with open(csv_path, "r", encoding="utf-8-sig") as f:
-        reader = csv.reader(f)
-        rows_raw = list(reader)
-
-    if not rows_raw:
-        raise ValueError("Empty CSV file")
-
-    has_header, data_rows, csv_repairs = _normalize_csv(rows_raw)
-
-    if not data_rows:
-        raise ValueError("No data rows in CSV (only a header)")
-
-    # Build row dicts for import_rows: parse amounts from CSV columns
-    import_data = []
-    parse_errors = []
-    for row_num, row in enumerate(data_rows, start=2 if has_header else 1):
-        if len(row) < 3:
-            parse_errors.append({"row": row_num, "reason": "Too few columns"})
-            continue
-
-        row_date = row[0].strip()
-        row_desc = row[1].strip()
-
-        if not row_desc:
-            parse_errors.append({"row": row_num, "reason": "Missing description"})
-            continue
-
-        if len(row) >= 4 and (row[2].strip() or row[3].strip()):
-            try:
-                dr = models.parse_amount(row[2]) if row[2].strip() else 0
-                cr = models.parse_amount(row[3]) if row[3].strip() else 0
-                amount_cents = dr - cr
-            except Exception:
-                parse_errors.append({"row": row_num, "reason": f"Bad amount '{row[2].strip()}/{row[3].strip()}'"})
-                continue
-        else:
-            try:
-                amount_cents = models.parse_amount(row[2])
-            except Exception:
-                parse_errors.append({"row": row_num, "reason": f"Bad amount '{row[2].strip()}'"})
-                continue
-
-        import_data.append({
-            'date': row_date,
-            'description': row_desc,
-            'amount_cents': amount_cents,
-        })
-
-    result = models.import_rows(bank_acct['id'], import_data)
-    result['rows_processed'] = len(data_rows)
-    result['skipped'] = result['skipped'] + len(parse_errors)
-    if csv_repairs:
-        result["rows_repaired"] = len(csv_repairs)
-    if parse_errors:
-        all_errors = parse_errors + result.get('errors', [])
-        result['errors'] = all_errors[:20]
-    return _import_landed(result, 'import_csv')
+    path = _check_path(path, "file")
+    if not os.path.exists(path):
+        raise ValueError(f"File not found: {path}")
+    acct = models.get_account_by_name(account)
+    if not acct:
+        raise ValueError(f"Account not found: {account}")
+    if expect and no_expect:
+        raise ValueError("Give expect OR no_expect=True, not both.")
+    if kind != 'gl' and not expect and not no_expect:
+        raise ValueError(
+            "A bank import needs the statement's closing balance: expect='12,345.67'. "
+            "It is what proves the file went in once and whole. For a file with no "
+            "statement behind it, pass no_expect=True.")
+    problems = []
+    if kind == 'ofx':
+        rows = models.parse_ofx(path)
+    else:
+        with open(path, "r", encoding="utf-8-sig") as f:
+            raw = list(csv.reader(f))
+        if not raw:
+            raise ValueError("Empty CSV file")
+        rows, problems, _ = models.csv_bank_rows(raw, gl=(kind == 'gl'))
+    try:
+        return models.import_bank_rows(
+            acct['id'], rows, expect=models.parse_amount(expect) if expect else None,
+            as_of=as_of or None, dry_run=dry_run, problems=problems,
+            prefix='gl' if kind == 'gl' else 'imp')
+    except models.ImportRefused as e:
+        if any('After fiscal year end' in p['reason'] for p in e.problems):
+            raise models.ImportRefused(
+                f"{e} These rows are dated AFTER the year-end this file is working on. "
+                f"Check get_info()['working_year_end']: if you are meant to be doing a "
+                f"later year, move it with set_fiscal_settings(working_year_end=...) and "
+                f"import again. Do not silently drop the rows.", e.problems, e.likely_duplicates,
+                e.difference, e.summary) from None
+        raise
 
 
 @mcp.tool()
-def import_ofx(db_path: str, ofx_path: str, bank_account: str) -> dict:
-    """Import a bank OFX/QBO file. Applies import rules to auto-categorize.
+@_with_import_doc
+def import_csv(db_path: str, csv_path: str, bank_account: str, expect: str = "",
+               no_expect: bool = False, as_of: str = "", dry_run: bool = False) -> dict:
+    """Import a bank CSV file. Import rules decide each row's account; an
+    unmatched row goes to EX.SUSP (review with get_ledger('EX.SUSP')).
 
-    OFX/QBO files are standard bank download formats. Supports both XML-based
-    and SGML-based OFX files. Positive amounts = deposits, negative = payments.
-    Unmatched rows go to EX.SUSP (suspense). Review with get_ledger('EX.SUSP').
+    CSV: Date, Description, Amount (or Date, Description, Debit, Credit), or a
+    multi-column bank export (columns auto-detected). Positive = money in.
     """
-    _init(db_path)
-
-    ofx_path = _check_path(ofx_path, "ofx_path")
-    if not os.path.exists(ofx_path):
-        raise ValueError(f"File not found: {ofx_path}")
-
-    bank_acct = models.get_account_by_name(bank_account)
-    if not bank_acct:
-        raise ValueError(f"Bank account not found: {bank_account}")
-
-    rows = models.parse_ofx(ofx_path)
-    return _import_landed(models.import_rows(bank_acct['id'], rows), 'import_ofx')
+    return _import_file(db_path, csv_path, bank_account, 'csv', expect, no_expect,
+                        as_of, dry_run)
 
 
 @mcp.tool()
-def import_gl(db_path: str, csv_path: str, bank_account: str) -> dict:
-    """Import a pre-categorized general ledger CSV. Cross-accounts are specified per row.
+@_with_import_doc
+def import_ofx(db_path: str, ofx_path: str, bank_account: str, expect: str = "",
+               no_expect: bool = False, as_of: str = "", dry_run: bool = False) -> dict:
+    """Import a bank OFX/QBO file. Import rules decide each row's account. A
+    transaction whose bank id (FITID) is already in the books is skipped: that
+    match is certain, so overlapping downloads need no editing.
+    """
+    return _import_file(db_path, ofx_path, bank_account, 'ofx', expect, no_expect,
+                        as_of, dry_run)
 
-    Use this when converting from another accounting system (a legacy GL, QuickBooks GL,
-    Sage, etc.) where every transaction already has its cross-account known.
-    No import rules are applied — the cross-account column is used directly.
 
-    CSV format: Date, Description, Amount, CrossAccount.
-    Positive amounts = debits to the primary account, negative = credits.
-    All cross-accounts must already exist in the chart of accounts.
+@mcp.tool()
+@_with_import_doc
+def import_gl(db_path: str, csv_path: str, bank_account: str, expect: str = "",
+              no_expect: bool = False, as_of: str = "", dry_run: bool = False) -> dict:
+    """Import a pre-categorized general ledger CSV: Date, Description, Amount,
+    CrossAccount. No rules: each row names its other side, which must already
+    exist. For converting from another system (QuickBooks GL, Sage, etc.).
+    Positive = debit to the primary account. expect is optional here.
+    """
+    return _import_file(db_path, csv_path, bank_account, 'gl', expect, no_expect,
+                        as_of, dry_run)
+
+
+@mcp.tool()
+def recode_transaction(db_path: str, txn_id: int, from_account: str, to_account: str,
+                       tax_code: str = '') -> dict:
+    """Change the account on ONE line of a posted transaction, in place.
+
+    The transaction keeps its number, date and other lines; a reconciled bank
+    line keeps its tick. Refused when the period is locked, the entry is the
+    opening conversion, the line being changed is itself reconciled, the
+    transaction has no line (or several lines) on from_account, or to_account
+    is a total.
+
+    tax_code: treat the line as gross and split out the tax (as reclass does).
+    Refused if the transaction already has a line on that tax account.
     """
     _init(db_path)
-
-    csv_path = _check_path(csv_path, "csv_path")
-    if not os.path.exists(csv_path):
-        raise ValueError(f"File not found: {csv_path}")
-
-    bank_acct = models.get_account_by_name(bank_account)
-    if not bank_acct:
-        raise ValueError(f"Account not found: {bank_account}")
-
-    with open(csv_path, "r", encoding="utf-8-sig") as f:
-        reader = csv.reader(f)
-        rows_raw = list(reader)
-
-    if not rows_raw:
-        raise ValueError("Empty CSV file")
-
-    # Detect header row
-    first = rows_raw[0]
-    has_header = any(h.strip().lower() in ('date', 'description', 'amount', 'crossaccount', 'cross_account')
-                     for h in first)
-    data_rows = rows_raw[1:] if has_header else rows_raw
-
-    if not data_rows:
-        raise ValueError("No data rows in CSV (only a header)")
-
-    import_data = []
-    parse_errors = []
-    for row_num, row in enumerate(data_rows, start=2 if has_header else 1):
-        if len(row) < 4:
-            parse_errors.append({"row": row_num, "reason": f"Need 4 columns, got {len(row)}"})
-            continue
-
-        row_date = row[0].strip()
-        row_desc = row[1].strip()
-        cross_acct = row[3].strip()
-
-        if not row_desc:
-            parse_errors.append({"row": row_num, "reason": "Missing description"})
-            continue
-
-        if not cross_acct:
-            parse_errors.append({"row": row_num, "reason": "Missing cross-account"})
-            continue
-
-        try:
-            amount_cents = models.parse_amount(row[2])
-        except Exception:
-            parse_errors.append({"row": row_num, "reason": f"Bad amount '{row[2].strip()}'"})
-            continue
-
-        import_data.append({
-            'date': row_date,
-            'description': row_desc,
-            'amount_cents': amount_cents,
-            'cross_account': cross_acct,
-        })
-
-    result = models.import_gl_rows(bank_acct['id'], import_data)
-    result['rows_processed'] = len(data_rows)
-    result['skipped'] = result['skipped'] + len(parse_errors)
-    if parse_errors:
-        all_errors = parse_errors + result.get('errors', [])
-        result['errors'] = all_errors[:20]
-    return _import_landed(result, 'import_gl')
+    return models.recode_transaction(txn_id, from_account, to_account, tax_code)
 
 
 @mcp.tool()
@@ -1794,10 +2159,17 @@ def trace_account(db_path: str, account_name: str,
 
 
 @mcp.tool()
-def set_lock_date(db_path: str, lock_date: str = "") -> dict:
+def set_lock_date(db_path: str, lock_date: str = "", reopen_confirm: str = "",
+                  accept_reason: str = "") -> dict:
     """Show or set the lock date. Transactions on or before the lock date cannot be posted, edited, or deleted.
 
     If lock_date is provided (YYYY-MM-DD), sets it. If omitted, returns the current lock date.
+    Moving the lock BACK reopens a closed period: refused unless reopen_confirm
+    carries the operator's go-ahead (must say 'reopen'), and recorded.
+    accept_reason: on a re-lock (at or past the current lock), accept every
+    reopened window it covers that has CHANGED, with this reason (e.g. "24AJE
+    posted"). check_books then reads it as ok until it changes again. Refused
+    when nothing is there to accept.
     """
     _init(db_path)
 
@@ -1805,8 +2177,15 @@ def set_lock_date(db_path: str, lock_date: str = "") -> dict:
         normalized = _normalize_date(lock_date)
         if not normalized:
             raise ValueError(f"Invalid date: '{lock_date}'. Use YYYY-MM-DD format.")
-        models.set_fiscal_settings(lock_date=normalized)   # guarded: refuses a lock past the ceiling
-        return {"lock_date": normalized, "message": f"Lock date set to {normalized}"}
+        res = models.set_fiscal_settings(lock_date=normalized,   # guarded: ceiling + backwards
+                                         reopen=_reopen_ok(reopen_confirm), via='mcp',
+                                         accept=accept_reason)
+        out = {"lock_date": normalized, "message": f"Lock date set to {normalized}",
+               "accepted": res.get('accepted', 0)}
+        if res.get('pins_off'):
+            # v188 — red pins in the locked period: a warning, never a refusal.
+            out["warning"] = models.pins_off_warning(res['pins_off'])
+        return out
     else:
         current = models.get_meta("lock_date", "")
         return {"lock_date": current or None}
@@ -1849,6 +2228,207 @@ def setup_detailed_ap(db_path: str) -> dict:
     return {"success": True, "message": result}
 
 
+@mcp.tool()
+def create_rules_from_history(db_path: str, accepted: list[dict],
+                              priority: int = 5) -> dict:
+    """Write the rules a PERSON accepted from learn_rules_from_history.
+
+    accepted: [{"keyword": "PETROCAN", "account": "EX.FUEL", "tax_code": "G5"}, ...]
+
+    Deliberately separate from the mining call: finding a pattern is arithmetic,
+    accepting it is judgement. Do not pass the whole proposal list back
+    unreviewed — show the operator what you found and post what they approve.
+    Refuses an unknown account, a total account, and a keyword an existing rule
+    already covers, naming each refusal rather than dropping it."""
+    _init(db_path)
+    return models.create_rules_from_history(accepted, priority=priority)
+
+
+def _audit_out(r):
+    return {"at": r["at"], "initials": r["initials"], "user_id": r["user_id"], "role": r["role"],
+            "door": r["door"], "action": r["action"], "txn_id": r["txn_id"], "batch": r["batch"],
+            "summary": r["summary"]}
+
+
+@mcp.tool()
+def whoami(db_path: str) -> dict:
+    """Who this server acts as in these books: every change it makes is stamped
+    with this user. Agents name themselves with GRID_AGENT in the server's
+    environment; unnamed, you are 'AI'. edit_date: you cannot add, change or
+    delete anything dated on or before it (nor before the lock date)."""
+    _init(db_path)
+    a = models.current_actor()
+    lock, words = models.effective_lock()
+    return {"id": a["id"], "initials": a["initials"], "name": a["name"], "role": a["role"],
+            "door": a["door"], "edit_date": a.get("edit_date") or "",
+            "cannot_write_through": lock, "because": words if lock else ""}
+
+
+@mcp.tool()
+def list_users(db_path: str) -> dict:
+    """Everyone who has worked in these books: id, initials, name, role
+    ('human' or 'ai'), edit date, active. Read-only: only a person changes users,
+    in the browser."""
+    _init(db_path)
+    return {"users": [{k: u[k] for k in ("id", "slot", "role", "name", "initials", "edit_date", "active")}
+                      for u in models.get_users(include_retired=True)]}
+
+
+@mcp.tool()
+def read_audit_log(db_path: str, limit: int = 50, txn_id: int = 0, initials: str = "",
+                   since: str = "", action: str = "") -> dict:
+    """The audit log, newest first: who did what, through which door.
+    Filter by one transaction (txn_id), one user (initials), on/after a date
+    (since, YYYY-MM-DD), or one action (post, memo, edit, recode, move, delete,
+    post-batch, delete-batch, delete-aje, account, lock, lock-accept, pin, user,
+    delete-report, unlink-total, delete-total, restore, start). 'account' = one
+    row per field changed on an account (description, number, GIFI, lead sheet,
+    normal balance, related company), before and after in the summary.
+    Also txn_authors on a single entry: get_transaction shows them."""
+    _init(db_path)
+    rows = models.get_audit(limit=limit, txn_id=txn_id or None, initials=initials or None,
+                            since=since or None, action=action or None)
+    return {"rows": [_audit_out(r) for r in rows], "count": len(rows)}
+
+
+def _pin_sign(account_id):
+    a = models.get_account(account_id)
+    return 1 if not a or a["normal_balance"] == "D" else -1
+
+
+def _pin_out(p):
+    """A pin in get_ledger's sign (credit-normal accounts read positive), so
+    pinned_cents compares directly with get_ledger's running_balance_cents."""
+    s = _pin_sign(p["account_id"])
+    flip = lambda c: None if c is None else c * s
+    return {"pin_id": p["id"], "account": p["account"], "line_id": p["line_id"],
+            "date": p["date"], "description": p["description"],
+            "pinned_cents": flip(p["pinned"]), "current_cents": flip(p["current"]),
+            "diff_cents": flip(p["diff"]), "status": p["status"], "note": p["memo"]}
+
+
+@mcp.tool()
+def pin_balance(db_path: str, line_id: int, balance: str = "", note: str = "") -> dict:
+    """Pin the running balance at one ledger line: a sticky note saying what the
+    balance there should be. Posts nothing.
+
+    line_id comes from get_ledger. balance is in get_ledger's sign: the
+    running_balance it shows on that line (a credit-normal account reads
+    positive); blank = take the running balance as it stands now. note is free text (which statement, say).
+    Pinning a line that already has a pin updates it.
+
+    Use it as you key: pin each statement's closing balance at the last entry of
+    that statement. Anything that later changes the history up to that line
+    (yours or anyone's) turns the pin 'off' — list_pins(only_off=True) is the
+    one-call check that past figures still stand."""
+    _init(db_path)
+    amount = None
+    if (balance or "").strip():
+        with models.get_db() as db:
+            ln = db.execute("SELECT account_id FROM lines WHERE id=?", (line_id,)).fetchone()
+        if not ln:
+            raise ValueError(f"No line {line_id}. Read get_ledger for line ids.")
+        amount = models.parse_amount(balance) * _pin_sign(ln["account_id"])
+    return _pin_out(models.pin_balance(line_id, amount, note if note else None))
+
+
+@mcp.tool()
+def unpin_balance(db_path: str, pin_id: int) -> dict:
+    """Remove a pin (pin_id from list_pins or pin_balance)."""
+    _init(db_path)
+    models.unpin(pin_id)
+    return {"removed": pin_id}
+
+
+@mcp.tool()
+def list_pins(db_path: str, account_name: str = "", only_off: bool = False) -> dict:
+    """Every pinned balance and whether it still ties. status 'ok' = the running
+    balance at that line equals the pin; 'off' = it moved (diff_cents = current -
+    pinned); 'gone' = the pinned line was deleted or moved to another account.
+    only_off lists just the off and gone ones. Report what is off; do not
+    re-pin a figure to make it tie unless the operator says the change was meant."""
+    _init(db_path)
+    aid = None
+    if account_name:
+        acct = models.get_account_by_name(account_name)
+        if not acct:
+            raise ValueError(f"Account not found: {account_name}")
+        aid = acct["id"]
+    got = models.get_pins(aid, only_off=only_off)
+    return {"pins": [_pin_out(p) for p in got],
+            "off": sum(1 for p in got if p["status"] != models.PIN_OK)}
+
+
+@mcp.tool()
+def reconcile_lines(db_path: str, line_ids: list[int], statement_tag: str = "",
+                    reopen: bool = False, account_name: str = "") -> dict:
+    """Mark lines cleared against a statement, or reopen them.
+
+    line_ids come from uncleared_items or get_ledger. statement_tag stamps the
+    statement it cleared on (a date, 'FEB-2026', a payment reference) so the
+    items group by statement instead of being an undifferentiated tick; leave it
+    blank for a plain mark. Pass reopen=True to un-clear.
+
+    WHAT cleared is read off the bank statement — source data. Do not infer a
+    line cleared because it looks like it should have.
+
+    account_name (recommended): every line_id must then be a line on that
+    account, or nothing is marked — a mistyped id is refused, not applied to
+    some other account's line."""
+    if not line_ids:
+        raise ValueError("No line_ids given. Read uncleared_items first and match to the statement.")
+    _init(db_path)
+    if account_name:
+        acct = models.get_account_by_name(account_name)
+        if not acct:
+            raise ValueError(f"Account not found: {account_name}")
+        models.reconcile_lines(acct["id"], line_ids, statement_tag, reopen)
+    else:
+        models.batch_reconcile(line_ids, 0 if reopen else (statement_tag.strip() or 1))
+    return {
+        "reopened" if reopen else "cleared": len(line_ids),
+        "line_ids": line_ids,
+        "statement_tag": "" if reopen else (statement_tag.strip() or ""),
+    }
+
+
+@mcp.tool()
+def delete_import_batch(db_path: str, batch_id: str, confirm: str) -> dict:
+    """Remove every transaction in one import, atomically — the undo half of delete-and-redo.
+
+    THE OPERATOR'S CALL, NEVER YOURS. The fix for a bad import is to correct the
+    file or the rules, wipe the batch, and import again — but wiping is
+    destructive, so a human says which batch and that they mean it. Pass their
+    confirmation as `confirm` (must say 'delete'). List the batches first and
+    tell them what you matched.
+
+    Refuses on its own if any line in the batch is reconciled or any date is on
+    or before the lock — at that point it is no longer just an import."""
+    if 'delete' not in (confirm or '').lower():
+        raise ValueError(
+            "delete_import_batch needs the operator's confirmation — pass "
+            "confirm='delete this batch'. Show them list_import_batches first "
+            "and name the batch you matched (dates, count, account)."
+        )
+    _init(db_path)
+    before = {b["batch_id"]: b for b in models.list_import_batches(limit=50)}
+    if batch_id not in before:
+        raise ValueError(
+            f"No import batch '{batch_id}'. Call list_import_batches and use a "
+            f"batch_id from it — do not guess."
+        )
+    b = before[batch_id]
+    models.delete_import_batch(batch_id)
+    return {
+        "deleted": True,
+        "batch_id": batch_id,
+        "txn_count_removed": b["txn_count"],
+        "date_from": b["date_from"],
+        "date_to": b["date_to"],
+        "main_account": b["main_account"],
+    }
+
+
 # ═══════════════════════════════════════════════════════════════════
 # HELPERS (CSV import)
 # ═══════════════════════════════════════════════════════════════════
@@ -1857,12 +2437,6 @@ def _normalize_date(s):
     """Try to normalize a date string to YYYY-MM-DD."""
     return models.normalize_date(s)
 
-
-def _normalize_csv(rows_raw):
-    """Delegates to models.normalize_csv — ONE csv normalizer for all interfaces
-    (content-based header detection, extra-field repair, signed Debit/Credit
-    netting on multi-column exports)."""
-    return models.normalize_csv(rows_raw)
 
 # ═══════════════════════════════════════════════════════════════════
 # EXPORT / PDF TOOLS
@@ -2026,18 +2600,20 @@ def export_aje_pdf(db_path: str, account_name: str, output_path: str,
 @mcp.tool()
 def import_aje(db_path: str, file_path: str, ref_prefix: str,
                journal_account: str = "", ye_date: str = "") -> dict:
-    """Import adjusting journal entries from a file.
+    """Import adjusting journal entries from a native AJE export file.
 
-    Supports native formats (IIF, TXT/Venice) via parse_csw_aje(), and
-    PDF/image/Excel via aje_extract.py (Anthropic API extraction).
+    Supports native formats (QuickBooks IIF `.iif`, Venice/MYOB `.txt` / `.ven`)
+    directly and locally via parse_csw_aje() — no external API calls. For PDF,
+    image, or Excel AJE schedules, have your AI agent read the document locally
+    and post via post_aje / post_transaction.
 
     Auto-matches CaseWare account names to GridTRX accounts. (Retained earnings is
-    computed off-book now — there is no roll to undo/redo; AJEs just post.)
+    computed off-book — there is no roll to undo/redo; AJEs just post.)
 
-    file_path: path to the AJE file (IIF, TXT, PDF, image, Excel).
+    file_path: path to the native AJE file (.iif, .txt, .ven).
     ref_prefix: reference prefix for posted transactions (e.g. 'AJE').
     journal_account: account name for journal routing (defaults to ref_prefix).
-    ye_date: fiscal year end date if re-roll is needed (YYYY-MM-DD, optional).
+    ye_date: accepted for compatibility; optional.
     """
     _init(db_path)
 
@@ -2050,5 +2626,171 @@ def import_aje(db_path: str, file_path: str, ref_prefix: str,
     return result
 
 
+# ═══════════════════════════════════════════════════════════════════
+# INVOICING TOOLS (posted AR entry -> PDF + handoff)
+# ═══════════════════════════════════════════════════════════════════
+
+@mcp.tool()
+def get_contact(db_path: str, account_name: str) -> dict:
+    """Get billing contact details (name, email, address, terms, default pay_url)
+    for a customer/vendor account (e.g. AR.ACME)."""
+    _init(db_path)
+    return models.get_contact(account_name)
+
+
+@mcp.tool()
+def set_contact(
+    db_path: str,
+    account_name: str,
+    name: Optional[str] = None,
+    email: Optional[str] = None,
+    address: Optional[str] = None,
+    terms_days: Optional[str] = None,
+    pay_url: Optional[str] = None,
+) -> dict:
+    """Save billing contact details on a posting account (e.g. AR.ACME).
+    Omitted/None fields stay unchanged. Pass terms_days='' to inherit the
+    company default."""
+    _init(db_path)
+    return models.set_contact(
+        account_name,
+        name=name,
+        email=email,
+        address=address,
+        terms_days=terms_days,
+        pay_url=pay_url,
+    )
+
+
+@mcp.tool()
+def set_invoice_settings(
+    db_path: str,
+    address: Optional[str] = None,
+    email: Optional[str] = None,
+    tax_number: Optional[str] = None,
+    pay_url: Optional[str] = None,
+    payment_note: Optional[str] = None,
+    terms_days: Optional[int] = None,
+    currency: Optional[str] = None,
+) -> dict:
+    """Set company-level invoice header and payment defaults (stored in meta).
+    Omitted/None fields stay unchanged. Call with no optional args to read."""
+    _init(db_path)
+    if all(v is None for v in (address, email, tax_number, pay_url,
+                               payment_note, terms_days, currency)):
+        return models.get_invoice_settings()
+    return models.set_invoice_settings(
+        address=address,
+        email=email,
+        tax_number=tax_number,
+        pay_url=pay_url,
+        payment_note=payment_note,
+        terms_days=terms_days,
+        currency=currency,
+    )
+
+
+@mcp.tool()
+def generate_invoice(
+    db_path: str,
+    txn_id: int,
+    pay_url: str = "",
+    output_path: str = "",
+    due_date: str = "",
+    note: str = "",
+    customer_account: str = "",
+) -> dict:
+    """Render a posted AR transaction to a clean PDF invoice and return a
+    structured handoff payload (including email_draft: to/subject/body and
+    pdf_path) for analog attachment or agent delivery via Gmail/Outlook MCP.
+
+    Recommended agent workflow for online payment links:
+      1. Post the AR transaction in GridTRX (GridTRX assigns invoice # and tax).
+      2. (Optional) Create a payment link via the user's Stripe/PayPal MCP for
+         total_cents + invoice_number, getting pay_url.
+      3. Call generate_invoice(..., pay_url=pay_url) to stamp the PDF with a
+         clickable Pay Online box and get pdf_path + email_draft.
+      4. Send or draft the email via the user's Gmail/Outlook MCP (or attach
+         pdf_path manually).
+    """
+    import pdf_reports
+
+    _init(db_path)
+    inv = models.build_invoice_data(
+        txn_id,
+        pay_url=pay_url or None,
+        due_date=due_date or None,
+        note=note or None,
+        customer_account=customer_account or None,
+    )
+    target = output_path.strip() if output_path and output_path.strip() else models.default_invoice_path(inv["invoice_number"])
+    resolved = _check_path(target, "output_path")
+    pdf_bytes = pdf_reports.invoice_pdf(inv)
+    os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
+    with open(resolved, "wb") as f:
+        f.write(pdf_bytes)
+    return {
+        **inv,
+        "pdf_path": resolved,
+        "bytes": len(pdf_bytes),
+    }
+
+
+@mcp.tool()
+def create_invoice(
+    db_path: str,
+    items: list[dict],
+    customer_account: str = "",
+    new_customer_name: str = "",
+    new_customer_email: str = "",
+    new_customer_address: str = "",
+    date: str = "",
+    reference: str = "",
+    pay_url: str = "",
+    due_date: str = "",
+    note: str = "",
+    output_path: str = "",
+) -> dict:
+    """Create and post a balanced AR customer invoice AND render its PDF in one
+    call. Either pass customer_account (e.g. 'AR.ACME') or new_customer_name
+    (auto-creates AR.<CODE> on the AR subledger + saves billing contact).
+
+    items: list of dicts with description, amount_cents (pre-tax integer cents),
+      optional account (default 'REV.SVC'), optional tax_code (e.g. 'G5', 'TX').
+    Tax is calculated tax-exclusively and posted to the tax code's collected_account.
+    Returns invoice data, pdf_path, bytes, and email_draft for agent delivery.
+    """
+    import pdf_reports
+
+    _init(db_path)
+    explicit_out = _check_path(output_path.strip(), "output_path") if (output_path and output_path.strip()) else None
+    inv = models.create_invoice(
+        customer_account=customer_account or None,
+        new_customer_name=new_customer_name or None,
+        new_customer_email=new_customer_email or None,
+        new_customer_address=new_customer_address or None,
+        date_str=date or None,
+        items=items,
+        reference=reference or None,
+        pay_url=pay_url or None,
+        due_date=due_date or None,
+        note=note or None,
+    )
+    resolved = explicit_out or _check_path(models.default_invoice_path(inv["invoice_number"]), "output_path")
+    pdf_bytes = pdf_reports.invoice_pdf(inv)
+    os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
+    with open(resolved, "wb") as f:
+        f.write(pdf_bytes)
+    return {
+        **inv,
+        "pdf_path": resolved,
+        "bytes": len(pdf_bytes),
+    }
+
+
 if __name__ == "__main__":
+    # stdout is the agent's channel, so any package warning goes to stderr.
+    _pw = models.parts_warning()
+    if _pw:
+        print(f"GridTRX: {_pw}", file=sys.stderr)
     mcp.run()

@@ -74,9 +74,14 @@
       {% if holder %}<div class="holder">{{ holder }}</div>{% endif %}
       {% if warn %}<div class="warn">{{ warn }}</div>{% endif %}
 
-      <a class="door" id="door" href="{{ url_for('open_client', path=path, force='1') }}">
-        <span class="key">F3</span>{{ door }}
-      </a>
+      <form id="door-form" method="post" action="{{ url_for('open_client') }}">
+        <input type="hidden" name="path" value="{{ path }}">
+        <input type="hidden" name="force" value="1">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <button type="submit" class="door" id="door">
+          <span class="key">F3</span>{{ door }}
+        </button>
+      </form>
 
       <div class="after">
         <a href="{{ url_for('library') }}">← Back to the library</a>
@@ -92,7 +97,7 @@
 document.addEventListener('keydown', function (e) {
   if (e.key === 'F3' || (e.key === 'Enter' && e.target === document.body)) {
     e.preventDefault();
-    window.location.href = document.getElementById('door').getAttribute('href');
+    document.getElementById('door-form').submit();
   }
 });
 </script>

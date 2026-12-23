@@ -1,0 +1,201 @@
+{# v180 — the two classifications, one editor each, ONE copy for every screen
+   that shows them: report rows, the Chart, the ledger header. Included by
+   base.html; both are delegated listeners, so a page without the cells pays
+   nothing.
+
+   .ls-cell[data-aid]    the lead-sheet mark. Deliberately dumb: click, type up
+                         to three characters, Enter. Nothing pops up.
+   .gifi-cell[data-aid]  the GIFI code. Click opens the picker: type a code or
+                         words, arrows + Enter or click; the bottom row clears
+                         it. data-code = the code now; data-prefix = text kept
+                         in front of it (the ledger's "GIFI " button).
+
+   Each writes through its one model door (models.set_leadsheet /
+   models.set_gifi). The cell changes only when Grid says it saved; a refusal
+   or a dead server is said out loud, never swallowed. A save announces itself
+   with a 'grid:ls' / 'grid:gifi' event on the cell, so a screen can follow
+   (the Chart recounts what still needs a code). #}
+<style>
+  .ls-cell[data-aid], .gifi-cell[data-aid] { cursor:pointer; }
+  td.ls-cell[data-aid]:hover, td.gifi-cell[data-aid]:hover { background:var(--accent-bg); }
+  td.ls-cell[data-aid]:empty::before, td.gifi-cell[data-aid]:empty::before {
+    content:'·'; color:var(--faint); }
+  .ls-cell input { width:34px; font-family:var(--mono); font-size:10px; text-align:right;
+    padding:0 2px; border:1px solid var(--sel-border); border-radius:2px;
+    background:var(--surface); color:inherit; text-transform:uppercase; }
+  #gifi-dropdown { position:fixed; z-index:999; width:360px; display:none;
+    background:var(--surface); color:var(--text); border:1px solid var(--border);
+    box-shadow:0 2px 10px rgba(0,0,0,.2); font-size:11px; font-family:var(--mono); }
+  #gifi-search { width:100%; padding:5px 7px; border:none; font:inherit;
+    border-bottom:1px solid var(--border-light); background:var(--surface); color:var(--text); }
+  #gifi-list { max-height:260px; overflow-y:auto; }
+  #gifi-list > div { padding:3px 7px; cursor:pointer; white-space:nowrap; overflow:hidden;
+    text-overflow:ellipsis; }
+  #gifi-list > div.on { background:var(--sel); }
+  #gifi-list > div.cur b { text-decoration:underline; }
+  #gifi-list > div.none { color:var(--muted); cursor:default; }
+  #gifi-list > div.clear { color:var(--muted); border-top:1px solid var(--border-light); }
+</style>
+<script>
+// ── L/S inline editor — click, type, Enter. Nothing pops up. ──
+(function () {
+  const MAX = {{ LEADSHEET_MAX }};
+  document.addEventListener('click', function (e) {
+    const cell = e.target.closest('.ls-cell[data-aid]');
+    if (!cell || cell.querySelector('input')) return;
+    const old = cell.textContent.trim();
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.value = old; inp.maxLength = MAX;
+    cell.textContent = ''; cell.appendChild(inp);
+    inp.focus(); inp.select();
+    let done = false;
+    const commit = function () {
+      if (done) return; done = true;
+      const v = inp.value.trim().toUpperCase().slice(0, MAX);
+      cell.textContent = v;
+      if (v === old) return;
+      fetch('/api/account-leadsheet/' + cell.dataset.aid, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+        body: new URLSearchParams({value: v})
+      }).then(r => r.json()).then(d => {
+        if (d.ok) {
+          cell.textContent = d.leadsheet;
+          cell.dispatchEvent(new CustomEvent('grid:ls', {bubbles: true, detail: d}));
+        }
+        else { cell.textContent = old; alert(d.error); }
+      }).catch(() => { cell.textContent = old; alert('Grid did not answer. The lead sheet was not changed.'); });
+    };
+    inp.onkeydown = function (ev) {
+      ev.stopPropagation();
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(); }
+      if (ev.key === 'Escape') { done = true; cell.textContent = old; }
+    };
+    inp.onblur = commit;
+  });
+})();
+
+// ── GIFI picker — the CRA list (RC4088), searchable, keyboard or mouse ──
+(function () {
+  let codes = null;      // [{code, desc}] from /api/gifi/codes, loaded on first use
+  let cell = null;       // the slot being changed
+  let box = null, hits = [], at = 0;
+
+  function build() {
+    box = document.createElement('div');
+    box.id = 'gifi-dropdown';
+    box.innerHTML = '<input type="text" id="gifi-search" autocomplete="off" '
+      + 'placeholder="Type a code or words: 8710, bank charges">'
+      + '<div id="gifi-list"></div>';
+    document.body.appendChild(box);
+    const s = box.querySelector('#gifi-search');
+    s.addEventListener('input', function () { render(s.value); });
+    s.addEventListener('keydown', function (ev) {
+      ev.stopPropagation();   // the screen's own keys (Enter opens a ledger) stay out of it
+      if (ev.key === 'ArrowDown') { ev.preventDefault(); mark(at + 1); }
+      else if (ev.key === 'ArrowUp') { ev.preventDefault(); mark(at - 1); }
+      else if (ev.key === 'Enter') { ev.preventDefault(); if (hits[at]) pick(hits[at].code); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); close(); }
+    });
+    box.addEventListener('mousedown', function (ev) {
+      const row = ev.target.closest('#gifi-list > div[data-i]');
+      if (!row) return;
+      ev.preventDefault();    // keep focus in the search box
+      pick(hits[+row.dataset.i].code);
+    });
+  }
+
+  // Every word must appear in "code title"; a typed four-digit code is
+  // highlighted when it is on the list, else the current code, else the first.
+  function render(q) {
+    const list = document.getElementById('gifi-list');
+    if (!codes) { list.innerHTML = '<div class="none">Loading the GIFI list…</div>'; return; }
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const cur = cell ? (cell.dataset.code || '') : '';
+    hits = codes.filter(c => {
+      const t = (c.code + ' ' + c.desc).toLowerCase();
+      return words.every(w => t.includes(w));
+    });
+    if (cur) hits.push({code: '', desc: 'Remove the code'});
+    let html = hits.length ? '' : '<div class="none">No GIFI item matches.</div>';
+    hits.forEach((c, i) => {
+      const k = c.code === cur ? 'cur' : '';
+      html += c.code
+        ? `<div data-i="${i}" class="${k}"><b>${esc(c.code)}</b> ${esc(c.desc)}</div>`
+        : `<div data-i="${i}" class="clear">${esc(c.desc)} (${esc(cur)})</div>`;
+    });
+    list.innerHTML = html;
+    const exact = hits.findIndex(c => c.code && c.code === q.trim());
+    const now = hits.findIndex(c => c.code && c.code === cur);
+    mark(exact >= 0 ? exact : (!words.length && now >= 0) ? now : 0);
+  }
+
+  function mark(i) {
+    const rows = document.querySelectorAll('#gifi-list > div[data-i]');
+    if (!rows.length) return;
+    at = Math.max(0, Math.min(i, rows.length - 1));
+    rows.forEach((r, k) => r.classList.toggle('on', k === at));
+    rows[at].scrollIntoView({block: 'nearest'});
+  }
+
+  function place(el) {
+    const r = el.getBoundingClientRect(), W = 360, H = 300;
+    const left = Math.max(8, Math.min(r.right - W, window.innerWidth - W - 8));
+    let top = r.bottom + 2;
+    if (top + H > window.innerHeight && r.top - H - 2 > 0) top = r.top - H - 2;
+    box.style.left = left + 'px';
+    box.style.top = top + 'px';
+  }
+
+  function open(el) {
+    cell = el;
+    if (!box) build();
+    const s = document.getElementById('gifi-search');
+    s.value = '';
+    place(el);
+    box.style.display = 'block';
+    s.focus();
+    render('');
+    if (!codes) {
+      fetch('/api/gifi/codes').then(r => r.json()).then(c => {
+        codes = c;
+        if (cell === el) render(s.value);
+      }).catch(() => { close(); alert('Grid did not answer. The GIFI list could not be loaded.'); });
+    }
+  }
+
+  function close() {
+    if (box) box.style.display = 'none';
+    cell = null;
+  }
+
+  function pick(code) {
+    const el = cell;
+    close();
+    if (!el || code === (el.dataset.code || '')) return;
+    fetch('/api/gifi/set', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({account_id: parseInt(el.dataset.aid), gifi_code: code})
+    }).then(r => r.json()).then(d => {
+      if (!d.ok) { alert(d.error); return; }
+      const pre = el.dataset.prefix || '';
+      el.dataset.code = d.gifi_code;
+      el.textContent = pre + (d.gifi_code || (pre ? '—' : ''));
+      el.title = d.description || 'GIFI code — click to pick one';
+      el.dispatchEvent(new CustomEvent('grid:gifi', {bubbles: true, detail: d}));
+    }).catch(() => alert('Grid did not answer. The GIFI code was not changed.'));
+  }
+
+  document.addEventListener('click', function (e) {
+    if (box && box.contains(e.target)) return;
+    const el = e.target.closest('.gifi-cell[data-aid]');
+    if (el) open(el); else close();
+  });
+  // The picker is pinned to the window, so it follows its line when the page
+  // scrolls. Never close on scroll: a wheel's last scroll events land after
+  // the click that opened it, and the picker would vanish as it appeared.
+  window.addEventListener('scroll', function (e) {
+    if (cell && !box.contains(e.target)) place(cell);
+  }, true);
+})();
+</script>

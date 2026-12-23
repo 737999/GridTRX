@@ -4,10 +4,10 @@
    turns shutting the window into a proper close. Included right after
    <body> so the fetch wrapper is installed before any page script runs. #}
   <script>
-  // ── v114 stale-tab guard (ported from Grid-XB AUD-1) ────────────────────────
+  // ── Stale-tab guard ────────────────────────────────────────────────────────
   // Every page remembers the books file it was rendered from. Two windows on one
-  // Grid can drift: window A still shows one client while window B closes it and
-  // opens another — a post from A would land in the second client's books.db with A's account
+  // Grid can drift: window A still shows Client A while window B closes it and
+  // opens Client B — a post from A would land in Client B's books.db with A's account
   // ids. So every AJAX call carries the file, and the server refuses writes that
   // do not match what is open now. One global wrapper; no per-callsite wiring.
   window.GRID_FILE = {{ (g.get('grid_file') or '')|tojson }};
@@ -51,7 +51,7 @@
     }, true);
   })();
   </script>
-  <!-- ── Closing Grid: the LAP formal close, adapted to a window that has an X ──
+  <!-- ── Closing Grid: formal close adapted to a browser window ──
        A web page cannot refuse its own X, so the X is made to DO the formal
        close instead: the window and the server live and die together, and the
        books are never left half-open. -->

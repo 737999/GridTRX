@@ -19,7 +19,7 @@
 </form>
 
 {% if query %}
-<p class="subtitle">{{ results|length }} result{{ 's' if results|length != 1 }} for "{{ query }}"</p>
+<p class="subtitle">{% if total > results|length %}First {{ results|length }} of {{ total }} results (newest first) for "{{ query }}"{% else %}{{ results|length }} result{{ 's' if results|length != 1 }} for "{{ query }}"{% endif %}</p>
 
 <table>
   <thead>

@@ -1,0 +1,99 @@
+name: Build and Release Desktop Bundles
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: GridTRX-windows
+            archive_name: GridTRX-windows.zip
+            exe_name: GridTRX.exe
+          - os: macos-latest
+            artifact_name: GridTRX-macos
+            archive_name: GridTRX-macos.zip
+            exe_name: GridTRX
+          - os: ubuntu-latest
+            artifact_name: GridTRX-linux
+            archive_name: GridTRX-linux.tar.gz
+            exe_name: GridTRX
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Build standalone binary with PyInstaller
+        run: pyinstaller --clean --noconfirm GridTRX.spec
+
+      - name: Package Windows bundle
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release_pkg/GridTRX | Out-Null
+          Copy-Item dist/GridTRX.exe release_pkg/GridTRX/
+          Copy-Item README.md, SKILL.md, ai.txt, LICENSE, sample_2025_bank.csv release_pkg/GridTRX/
+          Compress-Archive -Path release_pkg/GridTRX/* -DestinationPath GridTRX-windows.zip -Force
+
+      - name: Package macOS bundle
+        if: matrix.os == 'macos-latest'
+        run: |
+          mkdir -p release_pkg/GridTRX
+          cp dist/GridTRX README.md SKILL.md ai.txt LICENSE sample_2025_bank.csv release_pkg/GridTRX/
+          chmod +x release_pkg/GridTRX/GridTRX
+          (cd release_pkg && zip -r ../GridTRX-macos.zip GridTRX)
+
+      - name: Package Linux bundle
+        if: matrix.os == 'ubuntu-latest'
+        run: |
+          mkdir -p release_pkg/GridTRX
+          cp dist/GridTRX README.md SKILL.md ai.txt LICENSE sample_2025_bank.csv release_pkg/GridTRX/
+          chmod +x release_pkg/GridTRX/GridTRX
+          tar -czf GridTRX-linux.tar.gz -C release_pkg GridTRX
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.archive_name }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release-assets/GridTRX-windows.zip
+            release-assets/GridTRX-macos.zip
+            release-assets/GridTRX-linux.tar.gz

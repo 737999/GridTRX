@@ -178,7 +178,8 @@ def _build_account_detail(account_id, acct_name, acct_desc, begin, end, is_bs, d
 # PDF GENERATORS — all return bytes
 # ═══════════════════════════════════════════════════════════════════
 
-def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=False):
+def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=False,
+               footer=None):
     """Generate a portrait PDF for a single-column or comparative report (2-6 columns).
 
     Args:
@@ -189,11 +190,14 @@ def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=Fals
         rows: List of (item_dict, values_list). values_list is a list of ints
               (cents for amounts, basis-points for pct).
         hide_zero: If True, skip account rows where all values are zero.
+        footer: Optional one line printed at the foot of EVERY page, below the
+                body. Shrinks to fit the page width, never cut. None prints none.
 
     Returns:
         bytes — the PDF content.
     """
     from reportlab.lib.pagesizes import letter
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
 
     font, font_b = _setup_fonts()
@@ -254,6 +258,10 @@ def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=Fals
         c.setFont(font, 6)
         c.drawRightString(right_edge, ph - margin + 5, f'Page {page_num}')
         y = ph - margin - 18
+        if footer:   # header() runs once per page, so the footer does too
+            size = min(6, 6 * usable_w / stringWidth(footer, font, 6))
+            c.setFont(font, size)
+            c.drawString(margin, margin - 16, footer)
 
     def col_header():
         nonlocal y
@@ -282,6 +290,11 @@ def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=Fals
     for item, bals in rows:
         itype = item.get('item_type', 'account')
         indent = item.get('indent', 0) or 0
+        # A blank label styled single/double is a rule, as the screen draws
+        # it — not an empty row.
+        if itype == 'label' and not (item.get('description') or '') \
+                and item.get('sep_style') in ('single', 'double'):
+            itype = 'separator'
 
         if itype == 'separator':
             check_page()
@@ -316,11 +329,12 @@ def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=Fals
                     continue
 
             check_page()
-            # Description
+            # Description. v169: a line with no plain-English name prints blank,
+            # never the account code: codes are operator shorthand, not for clients.
             if item.get('acct_desc'):
                 desc = item['acct_desc']
             else:
-                desc = item.get('description') or item.get('acct_desc') or item.get('acct_name') or ''
+                desc = item.get('description') or item.get('acct_desc') or ''
             is_total = itype == 'total'
             fn = font_b if is_total else font
             c.setFont(fn, fs)
@@ -727,11 +741,12 @@ def aje_pdf(company, account_id, acct_name, acct_desc, begin, end):
     return buf.read()
 
 
-def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mode='periodic'):
+def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mode='periodic',
+                        hide_zero=True, font_size=None):
     """The 13-column report: one column per month, ending at `end_date`, + a total.
 
-    LAP could only run this on a fiscal year. This one takes ANY end date and
-    counts back — an off-fiscal-year twelve months is an ordinary request here.
+    Takes ANY end date and counts back twelve months — an off-fiscal-year
+    twelve-month span is an ordinary request here.
 
     mode='periodic'    each column is that MONTH'S ACTIVITY, plus a total column.
                        This is the income statement: activity is what it reports,
@@ -742,9 +757,22 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
                        month-end balances do not add up to anything, so the total
                        column is omitted rather than printed as nonsense.
 
+    hide_zero=True     an account row that is zero in every column does not print.
+                       False keeps it. Headings and totals print either way.
+    font_size=None     the standing layout: 5.5pt, names cut at 40 characters.
+                       A number sets that type size, scales the row height and
+                       the headings with it, and measures each name in the real
+                       font: it runs until it would reach that row's first amount,
+                       so a dash leaves it room and a big figure cuts it. Amounts
+                       are not fitted: a wide amount at a big size can touch its
+                       neighbour. See ai.txt.
+
     Landscape. Returns PDF bytes.
     """
+    if font_size is not None and font_size <= 0:
+        raise ValueError(f'font_size must be above zero, not {font_size}.')
     from reportlab.lib.pagesizes import letter, landscape
+    from reportlab.pdfbase.pdfmetrics import stringWidth
     from reportlab.pdfgen import canvas
     from calendar import monthrange
 
@@ -757,8 +785,8 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
     right_edge = pw - margin
     usable_w = pw - 2 * margin
 
-    fs = 5.5
-    line_h = 8
+    fs = 5.5 if font_size is None else font_size
+    line_h = fs * 8 / 5.5
     periodic = (mode != 'cumulative')
     ncols = months + (1 if periodic else 0)   # no total on month-end balances
 
@@ -766,6 +794,16 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
     desc_w = 110
     col_w = (usable_w - desc_w) // ncols
     max_desc_chars = int(desc_w / (fs * 0.5))
+
+    def name_text(text, font_name, first_amount=''):
+        if font_size is None:
+            return text[:max_desc_chars]
+        room = desc_w + col_w - 2     # the first amount's right edge
+        if first_amount:
+            room -= stringWidth(first_amount, font_name, fs) + fs / 2
+        while text and stringWidth(text, font_name, fs) > room:
+            text = text[:-1]
+        return text
 
     # Column right-edge positions
     col_rights = []
@@ -819,15 +857,15 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
 
     def header():
         nonlocal y
-        c.setFont(font_b, 8)
+        c.setFont(font_b, max(8, fs + 1))
         c.drawCentredString(pw / 2, ph - margin + 5, company)
-        c.setFont(font_b, 6)
+        c.setFont(font_b, max(6, fs))
         span = ('As at each month-end through ' if not periodic
                 else 'Monthly activity through ') + _short_date(end_date)
         c.drawCentredString(pw / 2, ph - margin - 5, f'{report_name} — {span}')
         c.setFont(font, 5)
         c.drawRightString(right_edge, ph - margin + 5, f'Page {page_num}')
-        y = ph - margin - 12
+        y = ph - margin - 12 - max(0, line_h - 8)
 
     def col_header():
         nonlocal y
@@ -854,6 +892,11 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
     for item, vals in rows:
         itype = item.get('item_type', 'account')
         indent = item.get('indent', 0) or 0
+        # A blank label styled single/double is a rule, as the screen draws
+        # it — not an empty row.
+        if itype == 'label' and not (item.get('description') or '') \
+                and item.get('sep_style') in ('single', 'double'):
+            itype = 'separator'
 
         if itype == 'separator':
             check_page()
@@ -874,24 +917,24 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
             desc = item.get('description') or ''
             if desc:
                 c.setFont(font_b, fs)
-                c.drawString(margin, y, ('  ' * indent + desc)[:max_desc_chars])
+                c.drawString(margin, y, name_text('  ' * indent + desc, font_b))
             y -= line_h
             continue
 
         if itype in ('account', 'total'):
-            # Skip zero rows for accounts
-            if itype == 'account' and all((v is None or v == 0) for v in vals):
+            if hide_zero and itype == 'account' and all((v is None or v == 0) for v in vals):
                 continue
 
             check_page()
             if item.get('acct_desc'):
                 desc = item['acct_desc']
             else:
-                desc = item.get('description') or item.get('acct_desc') or item.get('acct_name') or ''
+                desc = item.get('description') or item.get('acct_desc') or ''
             is_total = itype == 'total'
             fn = font_b if is_total else font
             c.setFont(fn, fs)
-            c.drawString(margin, y, ('  ' * indent + desc)[:max_desc_chars])
+            first = '' if vals[0] is None else _fmt_money(vals[0])
+            c.drawString(margin, y, name_text('  ' * indent + desc, fn, first))
 
             for i, v in enumerate(vals):
                 if v is None:
@@ -908,10 +951,9 @@ def monthly_columns_pdf(company, report_id, report_name, end_date, months=12, mo
 
 
 # ─── Procedures: the whole job, printed as one document ────────────
-# The direct descendant of the firm's own LAP print package ("Print Curr Yr TB & AJE"),
-# which walked BS -> IS -> AJE and printed each. Same three, same order — but
-# assembled into ONE pdf, and with the year-end asked for rather than assumed,
-# so an earlier year can be reprinted without editing anything.
+# Assembles BS -> IS -> AJE in one consistent order into a single PDF,
+# with the year-end asked for explicitly rather than assumed, so an earlier
+# year can be reprinted without editing anything.
 
 
 def _package_columns(report_id, ye_date, income_style):
@@ -1001,3 +1043,249 @@ def ye_package_pdf(company, ye_date):
     out = io.BytesIO()
     writer.write(out)
     return out.getvalue(), included
+
+
+def _wrap_text(text, font_name, font_size, max_width):
+    """Simple word-wrap using reportlab stringWidth (respects explicit newlines)."""
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    out = []
+    for para in str(text or '').splitlines():
+        words = para.split()
+        if not words:
+            out.append('')
+            continue
+        cur = words[0]
+        for w in words[1:]:
+            cand = cur + ' ' + w
+            if stringWidth(cand, font_name, font_size) <= max_width:
+                cur = cand
+            else:
+                out.append(cur)
+                cur = w
+        out.append(cur)
+    return out or ['']
+
+
+def invoice_pdf(inv):
+    """Render a clean, analog-modern PDF invoice from models.build_invoice_data().
+
+    Zero external APIs or templates. Clickable Pay Online link when inv['pay_url']
+    is set (with the plain URL printed underneath for paper copies). Returns bytes.
+    """
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.colors import HexColor
+    from reportlab.pdfgen import canvas
+
+    mono, mono_b = _setup_fonts()
+    sans, sans_b = 'Helvetica', 'Helvetica-Bold'
+
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    pw, ph = letter  # 612 x 792
+    margin = 48
+    right = pw - margin
+    usable_w = pw - 2 * margin
+
+    ink = HexColor('#1b1d1f')
+    muted = HexColor('#5f6670')
+    rule = HexColor('#d4d8de')
+    accent = HexColor('#1d4ed8')
+    box_bg = HexColor('#f5f7fa')
+
+    def fmt_dollars(cents):
+        neg = cents < 0
+        s = f"${abs(cents) / 100:,.2f}"
+        return f"-{s}" if neg else s
+
+    comp = inv['company']
+    cust = inv['customer']
+    currency = inv.get('currency') or ''
+    terms = inv.get('terms_days', 30)
+    terms_label = f"Net {terms} days" if terms else "Due on receipt"
+
+    # ── Header block ──
+    y_left = ph - margin
+    c.setFillColor(ink)
+    c.setFont(sans_b, 16)
+    c.drawString(margin, y_left, comp['name'])
+    y_left -= 16
+    c.setFont(sans, 9)
+    c.setFillColor(muted)
+    if comp.get('address'):
+        for ln in comp['address'].splitlines():
+            if ln.strip():
+                c.drawString(margin, y_left, ln.strip())
+                y_left -= 12
+    if comp.get('email'):
+        c.drawString(margin, y_left, comp['email'])
+        y_left -= 12
+    if comp.get('tax_number'):
+        c.drawString(margin, y_left, f"Tax #: {comp['tax_number']}")
+        y_left -= 12
+
+    y_right = ph - margin
+    c.setFillColor(ink)
+    c.setFont(sans_b, 20)
+    c.drawRightString(right, y_right - 2, "INVOICE")
+    y_right -= 22
+    meta_rows = [
+        ("Invoice #", inv['invoice_number']),
+        ("Date", _short_date(inv['date'])),
+        ("Due Date", _short_date(inv['due_date'])),
+        ("Terms", terms_label),
+    ]
+    for lbl, val in meta_rows:
+        c.setFont(sans, 9)
+        c.setFillColor(muted)
+        c.drawRightString(right - 95, y_right, lbl)
+        c.setFont(sans_b, 9)
+        c.setFillColor(ink)
+        c.drawRightString(right, y_right, str(val))
+        y_right -= 13
+
+    y = min(y_left, y_right) - 14
+    c.setStrokeColor(rule)
+    c.setLineWidth(0.75)
+    c.line(margin, y, right, y)
+    y -= 20
+
+    # ── Bill To block ──
+    c.setFont(sans_b, 8)
+    c.setFillColor(muted)
+    c.drawString(margin, y, "BILL TO")
+    y -= 14
+    c.setFont(sans_b, 11)
+    c.setFillColor(ink)
+    c.drawString(margin, y, cust['name'])
+    y -= 14
+    c.setFont(sans, 9.5)
+    c.setFillColor(muted)
+    if cust.get('address'):
+        for ln in cust['address'].splitlines():
+            if ln.strip():
+                c.drawString(margin, y, ln.strip())
+                y -= 12.5
+    if cust.get('email'):
+        c.drawString(margin, y, cust['email'])
+        y -= 12.5
+
+    y -= 18
+
+    # ── Line items table ──
+    amt_col_w = 110
+    desc_w = usable_w - amt_col_w - 12
+
+    def draw_table_header(y_pos):
+        c.setFillColor(box_bg)
+        c.rect(margin, y_pos - 6, usable_w, 20, fill=1, stroke=0)
+        c.setFillColor(muted)
+        c.setFont(sans_b, 8.5)
+        c.drawString(margin + 6, y_pos, "DESCRIPTION")
+        c.drawRightString(right - 6, y_pos, f"AMOUNT ({currency})" if currency else "AMOUNT")
+        c.setStrokeColor(rule)
+        c.setLineWidth(0.6)
+        c.line(margin, y_pos - 6, right, y_pos - 6)
+        return y_pos - 22
+
+    y = draw_table_header(y)
+
+    for item in inv['line_items']:
+        wrapped = _wrap_text(item['description'], sans, 9.5, desc_w)
+        row_h = max(18, len(wrapped) * 13 + 6)
+        if y - row_h < 130:
+            c.showPage()
+            y = ph - margin
+            y = draw_table_header(y)
+        c.setFont(sans, 9.5)
+        c.setFillColor(ink)
+        for idx, wline in enumerate(wrapped):
+            c.drawString(margin + 6, y - idx * 13, wline)
+        c.setFont(mono, 9.5)
+        c.drawRightString(right - 6, y, fmt_dollars(item['amount_cents']))
+        y -= row_h
+        c.setStrokeColor(rule)
+        c.setLineWidth(0.35)
+        c.line(margin, y + 6, right, y + 6)
+
+    # ── Totals block ──
+    totals_needed = 70 + 16 * len(inv['tax_lines'])
+    if y - totals_needed < 80:
+        c.showPage()
+        y = ph - margin
+
+    y -= 8
+    tot_label_x = right - amt_col_w - 12
+
+    if inv['tax_lines']:
+        c.setFont(sans, 9.5)
+        c.setFillColor(muted)
+        c.drawRightString(tot_label_x, y, "Subtotal")
+        c.setFont(mono, 9.5)
+        c.setFillColor(ink)
+        c.drawRightString(right - 6, y, fmt_dollars(inv['subtotal_cents']))
+        y -= 15
+        for tl in inv['tax_lines']:
+            c.setFont(sans, 9.5)
+            c.setFillColor(muted)
+            c.drawRightString(tot_label_x, y, tl['label'])
+            c.setFont(mono, 9.5)
+            c.setFillColor(ink)
+            c.drawRightString(right - 6, y, fmt_dollars(tl['amount_cents']))
+            y -= 15
+
+    c.setStrokeColor(ink)
+    c.setLineWidth(0.9)
+    c.line(tot_label_x - 60, y + 8, right, y + 8)
+    y -= 6
+    c.setFont(sans_b, 11)
+    c.setFillColor(ink)
+    c.drawRightString(tot_label_x, y, "Total Due")
+    c.setFont(mono_b, 11.5)
+    total_str = fmt_dollars(inv['total_cents']) + (f" {currency}" if currency else "")
+    c.drawRightString(right - 6, y, total_str)
+    y -= 28
+
+    # ── Payment callout (Pay Online URL + note) ──
+    pay_url = inv.get('pay_url') or ''
+    if pay_url:
+        url_lines = _wrap_text(pay_url, mono, 8, usable_w - 24)
+        box_h = 34 + len(url_lines) * 11
+        if y - box_h < 60:
+            c.showPage()
+            y = ph - margin
+        c.setFillColor(box_bg)
+        c.setStrokeColor(accent)
+        c.setLineWidth(0.8)
+        c.roundRect(margin, y - box_h + 12, usable_w, box_h, 4, fill=1, stroke=1)
+        c.setFont(sans_b, 10)
+        c.setFillColor(accent)
+        c.drawString(margin + 12, y - 4, "Pay Online by Credit Card / Bank Transfer  ->")
+        c.setFont(mono, 8)
+        c.setFillColor(ink)
+        for idx, uln in enumerate(url_lines):
+            c.drawString(margin + 12, y - 19 - idx * 11, uln)
+        c.linkURL(pay_url, (margin, y - box_h + 12, right, y + 12), relative=0)
+        y -= (box_h + 14)
+
+    for text_block in (inv.get('payment_note'), inv.get('note')):
+        if text_block:
+            wrapped = _wrap_text(text_block, sans, 9, usable_w)
+            if y - len(wrapped) * 12 < 50:
+                c.showPage()
+                y = ph - margin
+            c.setFont(sans, 9)
+            c.setFillColor(muted)
+            for wln in wrapped:
+                c.drawString(margin, y, wln)
+                y -= 12
+            y -= 8
+
+    # ── Footer ──
+    c.setFont(sans, 8)
+    c.setFillColor(muted)
+    c.drawString(margin, 28, f"{comp['name']}  ·  Invoice {inv['invoice_number']}")
+    c.drawRightString(right, 28, "Thank you for your business.")
+
+    c.save()
+    return buf.getvalue()
+

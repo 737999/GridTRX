@@ -107,7 +107,7 @@
 <form method="post" action="{{ url_for('aje_delete', journal_id=account.id) }}" style="margin-top:10px;max-width:760px">
   <input type="hidden" name="ref" value="{{ entry.ref }}">
   <button type="submit" class="btn btn-sm btn-danger"
-          onclick="return confirm('Delete {{ entry.ref }} entirely? Every line of it goes.')">Delete this entry</button>
+          onclick="return confirm({{ ('Delete ' ~ entry.ref ~ ' entirely? Every line of it goes.')|tojson|forceescape }})">Delete this entry</button>
 </form>
 {% endif %}
 
@@ -240,8 +240,8 @@
       const el = document.createElement('div');
       el.style.cssText = 'padding:3px 8px;cursor:pointer;display:flex;gap:8px';
       el.dataset.n = h[0];
-      el.innerHTML = '<b style="font-family:var(--mono);min-width:88px">' + h[0] +
-                     '</b><span style="color:var(--muted);overflow-wrap:anywhere">' + h[1] + '</span>';
+      el.innerHTML = '<b style="font-family:var(--mono);min-width:88px">' + esc(h[0]) +
+                     '</b><span style="color:var(--muted);overflow-wrap:anywhere">' + esc(h[1]) + '</span>';
       el.addEventListener('mousedown', function (ev) {
         ev.preventDefault(); inp.value = h[0]; hideDD(); recalc(); go(inp, 0, +1);
       });

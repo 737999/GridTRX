@@ -114,7 +114,7 @@
         .then(r=>r.json()).then(data=>{
           if (!data.length) { drop.style.display='none'; return; }
           drop.innerHTML = data.map(a =>
-            `<div style="padding:3px 8px;cursor:pointer;border-bottom:1px solid var(--border-light)" data-name="${a.name}" onmouseover="this.style.background='var(--accent-bg)'" onmouseout="this.style.background=''"><b>${a.name}</b> <span style="color:var(--muted)">${a.description}</span></div>`
+            `<div style="padding:3px 8px;cursor:pointer;border-bottom:1px solid var(--border-light)" data-name="${esc(a.name)}" onmouseover="this.style.background='var(--accent-bg)'" onmouseout="this.style.background=''"><b>${esc(a.name)}</b> <span style="color:var(--muted)">${esc(a.description)}</span></div>`
           ).join('');
           drop.style.display='block';
           drop.querySelectorAll('div').forEach(d => d.addEventListener('click', ()=>{

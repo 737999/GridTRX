@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+{% block title %}Chart of Accounts{% endblock %}
+
+{% block breadcrumb %}
+<div class="breadcrumb">
+  <a href="/">Home</a><span class="sep">▸</span>Chart of Accounts
+</div>
+{% endblock %}
+
+{% block content %}
+{# v180 — every account's two classifications side by side: the lead-sheet
+   letter (which working paper) and the GIFI code (which T2 line). Both cells
+   are the shared editors in templates/_classify.html. #}
+<style>
+  .chart-bar { display:flex; gap:14px; align-items:center; margin:8px 0 10px; font-size:12px; }
+  .chart-bar input[type=text] { width:220px; padding:4px 6px; font-size:12px; font-family:var(--mono); }
+  .chart-bar label { display:inline-flex; gap:5px; align-items:center; cursor:pointer; }
+  .chart { border-collapse:collapse; font-size:12px; font-family:var(--mono); }
+  .chart th { text-align:left; padding:3px 10px; font-size:10px; text-transform:uppercase;
+    color:var(--muted); font-weight:600; border-bottom:2px solid var(--border); white-space:nowrap; }
+  .chart th.r, .chart td.r { text-align:right; }
+  .chart td { padding:2px 10px; white-space:nowrap; font-variant-numeric:tabular-nums; }
+  .chart tr.acct:hover td { background:var(--surface-raised); }
+  .chart tr.sec td { padding:12px 10px 3px; font-weight:700; font-size:11px;
+    border-bottom:1px solid var(--border); font-family:var(--sans); }
+  .chart td.ls-cell, .chart td.gifi-cell { text-align:center; font-weight:700; min-width:48px;
+    border-left:1px solid var(--border-light); border-right:1px solid var(--border-light); }
+  .chart td.title { color:var(--muted); max-width:380px; overflow:hidden; text-overflow:ellipsis; }
+  .chart tr.need td.title, .chart tr.bad td.title { color:#c8102e; }
+  .chart a { color:inherit; text-decoration:none; }
+  .chart a:hover { text-decoration:underline; }
+</style>
+
+<h1>Chart of Accounts</h1>
+<p class="subtitle">{{ company }} — click a <b>Lead</b> or <b>GIFI</b> cell to change it.
+  {% if chart.anchor %}Balances: balance sheet at {{ chart.anchor.cy_end }}, income statement
+  for {{ chart.anchor.cy_start }} to {{ chart.anchor.cy_end }}.{% endif %}</p>
+
+<div class="chart-bar">
+  <input type="text" id="chartFind" placeholder="Find: account, name or code" autocomplete="off">
+  <label title="Accounts with money in them and no usable GIFI code. The GIFI export refuses until these are coded.">
+    <input type="checkbox" id="chartNeed"> Only accounts that need a GIFI code
+    (<span id="chartNeedN">{{ chart.need + chart.bad }}</span>)</label>
+  <span style="color:var(--muted)">{{ chart.accounts }} accounts ·
+    <span id="chartUncoded">{{ chart.uncoded }}</span> without a GIFI code ·
+    <span id="chartNoLs">{{ chart.no_leadsheet }}</span> without a lead sheet</span>
+</div>
+
+<table class="chart" id="chartTable">
+  <thead><tr>
+    <th>Account</th><th>Name</th><th class="r">Balance</th>
+    <th class="r" title="Lead sheet: up to three characters (A, B-1, 20)">Lead</th>
+    <th class="r" title="GIFI code: picked from the CRA list (RC4088)">GIFI</th>
+    <th>GIFI item</th>
+  </tr></thead>
+  <tbody>
+  {% for s in chart.sections %}
+    <tr class="sec"><td colspan="6">{{ s.title }}</td></tr>
+    {% for r in s.rows %}
+    <tr class="acct{% if r.need %} need{% endif %}{% if r.bad %} bad{% endif %}" data-money="{{ 1 if r.money and not r.suspense else 0 }}">
+      <td><a href="/ledger/{{ r.id }}">{{ r.name }}</a></td>
+      <td>{{ r.description }}</td>
+      <td class="r">{{ r.balance|money }}</td>
+      <td class="ls-cell" data-aid="{{ r.id }}" title="Lead sheet — click to type it">{{ r.leadsheet }}</td>
+      <td class="gifi-cell" data-aid="{{ r.id }}" data-code="{{ r.gifi_code }}"
+          title="{{ r.gifi_title or 'GIFI code — click to pick one' }}">{{ r.gifi_code }}</td>
+      <td class="title">{% if r.bad %}{{ r.gifi_code }} is not a code the T2 can use{% elif r.need %}needs a GIFI code{% else %}{{ r.gifi_title }}{% if r.gifi_code_else %} · else {{ r.gifi_code_else }} {{ r.gifi_else_title }}{% endif %}{% endif %}</td>
+    </tr>
+    {% endfor %}
+  {% else %}
+    <tr><td colspan="6" style="color:var(--muted)">No accounts yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+
+<script>
+(function () {
+  const table = document.getElementById('chartTable');
+  const find = document.getElementById('chartFind');
+  const needOnly = document.getElementById('chartNeed');
+
+  function count(sel) { return table.querySelectorAll(sel).length; }
+  function recount() {
+    document.getElementById('chartNeedN').textContent = count('tr.need, tr.bad');
+    document.getElementById('chartUncoded').textContent =
+      [...table.querySelectorAll('td.gifi-cell')].filter(c => !c.dataset.code).length;
+    document.getElementById('chartNoLs').textContent =
+      [...table.querySelectorAll('td.ls-cell')].filter(c => !c.textContent.trim()).length;
+  }
+
+  // Every word must appear somewhere on the row; section headings follow their rows.
+  function filter() {
+    const words = find.value.toLowerCase().split(/\s+/).filter(Boolean);
+    let head = null, shown = 0;
+    for (const tr of table.tBodies[0].rows) {
+      if (tr.classList.contains('sec')) {
+        if (head) head.style.display = shown ? '' : 'none';
+        head = tr; shown = 0; continue;
+      }
+      const t = tr.textContent.toLowerCase();
+      const ok = words.every(w => t.includes(w))
+        && (!needOnly.checked || tr.classList.contains('need') || tr.classList.contains('bad'));
+      tr.style.display = ok ? '' : 'none';
+      if (ok) shown++;
+    }
+    if (head) head.style.display = shown ? '' : 'none';
+  }
+  find.addEventListener('input', filter);
+  needOnly.addEventListener('change', filter);
+
+  table.addEventListener('grid:gifi', function (e) {
+    const tr = e.target.closest('tr'), d = e.detail;
+    const title = tr.querySelector('td.title');
+    tr.classList.remove('bad');
+    tr.classList.toggle('need', !d.gifi_code && tr.dataset.money === '1');
+    title.textContent = !d.gifi_code ? (tr.dataset.money === '1' ? 'needs a GIFI code' : '')
+      : d.description + (d.gifi_code_else ? ' · else ' + d.gifi_code_else + ' ' + d.else_description : '');
+    recount();
+  });
+  table.addEventListener('grid:ls', recount);
+})();
+</script>
+{% endblock %}

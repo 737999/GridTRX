@@ -1,6 +1,6 @@
 """
-GridTRX — Data Model & Database Layer (v2)
-NV-style architecture: reports contain ordered items.
+GridTRX — Data Model & Database Layer
+Report-driven double-entry architecture: reports contain ordered items.
 Items can be posting accounts, total accounts, labels, or separators.
 6 total-to columns enable flexible report arithmetic.
 All amounts stored as integers (cents). Double-entry enforced.
@@ -10,325 +10,29 @@ import sqlite3, os, sys, re as _re
 from datetime import datetime, date, timedelta
 from contextlib import contextmanager
 
-# ─── GIFI Code Reference (CRA 2026 full chart) ──────────────────────────
-# Strict validation: only codes in this dict are allowed.
-GIFI_CODES = {
-    # ══════════════════════════════════════════════════════════════════════
-    # S100 — BALANCE SHEET: ASSETS
-    # ══════════════════════════════════════════════════════════════════════
-    # Cash & deposits (1000-1059)
-    '1000': 'Cash and deposits',
-    '1001': 'Cash',
-    '1002': 'Deposits in Canadian banks',
-    '1003': 'Deposits in foreign banks',
-    '1006': 'Term deposits and guaranteed investment certificates',
-    # Short-term investments (1060-1119 — note: CRA groups these differently)
-    # Accounts receivable (1060-1119)
-    '1060': 'Accounts receivable',
-    '1061': 'Trade accounts receivable',
-    '1062': 'Allowance for doubtful accounts',
-    '1063': 'Unbilled revenue',
-    '1066': 'Accrued revenue',
-    # Inventories (1120-1179)
-    '1120': 'Inventories',
-    '1121': 'Raw materials',
-    '1122': 'Work in progress',
-    '1123': 'Finished goods',
-    '1124': 'Goods in transit',
-    # Short-term investments (1180-1239)
-    '1180': 'Canadian short-term investments',
-    '1181': 'Canadian term deposits',
-    '1187': 'Short-term foreign investments',
-    # Loans & notes receivable (1240-1299)
-    '1240': 'Loans and notes receivable',
-    '1241': 'Due from related parties',
-    '1244': 'Due from shareholders',
-    # Other current assets (1300-1479)
-    '1300': 'Tax instalments',
-    '1301': 'Income tax receivable',
-    '1302': 'GST/HST receivable',
-    # Prepaid expenses (1480-1499)
-    '1480': 'Prepaid expenses',
-    '1482': 'Prepaid insurance',
-    '1484': 'Prepaid rent',
-    # Total current assets
-    '1599': 'Total current assets',
-    # ── Tangible capital assets ──
-    # Land (1600-1619)
-    '1600': 'Land',
-    # Buildings (1680-1699)
-    '1680': 'Buildings',
-    '1681': 'Accumulated amortization — buildings',
-    # Machinery, equipment, furniture (1740-1779)
-    '1740': 'Machinery, equipment, furniture, fixtures',
-    '1741': 'Accumulated amortization — machinery/equipment',
-    '1742': 'Furniture and fixtures',
-    '1743': 'Accumulated amortization — furniture/fixtures',
-    # Computer equipment (1772-1779)
-    '1772': 'Computer equipment',
-    '1773': 'Accumulated amortization — computer equipment',
-    '1774': 'Computer software',
-    '1775': 'Accumulated amortization — computer software',
-    # Leasehold improvements (1780-1789)
-    '1780': 'Leasehold improvements',
-    '1781': 'Accumulated amortization — leasehold improvements',
-    # Other tangible assets
-    '1783': 'Other tangible capital assets',
-    '1784': 'Accumulated amortization — other tangible',
-    # Vehicles
-    '1786': 'Automobiles',
-    '1787': 'Accumulated amortization — automobiles',
-    # Total tangible capital assets
-    '1889': 'Total tangible capital assets (net)',
-    # ── Intangible capital assets ──
-    '2008': 'Goodwill',
-    '2009': 'Accumulated amortization — goodwill',
-    '2010': 'Patents',
-    '2011': 'Accumulated amortization — patents',
-    '2060': 'Trademarks',
-    '2061': 'Accumulated amortization — trademarks',
-    '2178': 'Other intangible assets',
-    '2179': 'Accumulated amortization — other intangible',
-    '2189': 'Total intangible capital assets (net)',
-    # ── Long-term assets ──
-    '2300': 'Long-term investments',
-    '2301': 'Investments in Canadian corporations',
-    '2302': 'Investments in foreign corporations',
-    '2310': 'Investments in associated corporations',
-    '2320': 'Investments in joint ventures',
-    '2360': 'Long-term receivables',
-    '2420': 'Due from related parties — long-term',
-    '2500': 'Other long-term assets',
-    '2510': 'Security deposits',
-    '2589': 'Total long-term assets',
-    '2599': 'Total assets',
-    # ══════════════════════════════════════════════════════════════════════
-    # S100 — BALANCE SHEET: LIABILITIES
-    # ══════════════════════════════════════════════════════════════════════
-    # Bank overdraft
-    '2600': 'Bank overdraft',
-    '2601': 'Bank indebtedness',
-    # Accounts payable (2620-2679)
-    '2620': 'Accounts payable and accrued liabilities',
-    '2621': 'Trade accounts payable',
-    '2622': 'Accrued liabilities',
-    '2624': 'Employee deductions payable',
-    '2626': 'Accrued wages and salaries',
-    '2628': 'Customer deposits and prepayments',
-    '2630': 'Royalties payable',
-    '2640': 'Current portion of deferred revenue',
-    # Taxes payable (2680-2699)
-    '2680': 'Taxes payable — federal',
-    '2681': 'Income tax payable — federal',
-    '2682': 'Income tax payable — provincial',
-    '2683': 'GST/HST payable',
-    '2684': 'Provincial sales tax payable',
-    '2685': 'Payroll taxes payable',
-    # Current debt (2700-2779)
-    '2700': 'Current portion of long-term debt',
-    '2701': 'Bank loans — current',
-    '2710': 'Notes payable — current',
-    '2740': 'Mortgage payable — current portion',
-    # Due to shareholders / related (2780-2819)
-    '2780': 'Due to shareholder(s)',
-    '2781': 'Due to shareholder(s)',
-    '2782': 'Due to directors',
-    '2789': 'Due to related parties',
-    '2790': 'Due to related corporations',
-    # Other current liabilities
-    '2800': 'Deferred revenue — current',
-    '2810': 'Current portion of obligations under capital lease',
-    # Total current liabilities
-    '3139': 'Total current liabilities',
-    # ── Long-term liabilities ──
-    '3140': 'Long-term bank loans',
-    '3141': 'Mortgages payable',
-    '3142': 'Bonds and debentures payable',
-    '3143': 'Due to shareholder(s) — long-term',
-    '3144': 'Notes payable — long-term',
-    '3145': 'Obligations under capital lease — long-term',
-    '3146': 'Due to related corporations — long-term',
-    '3148': 'Deferred income taxes',
-    '3300': 'Deferred revenue — long-term',
-    '3400': 'Other long-term liabilities',
-    '3450': 'Future income taxes',
-    '3499': 'Total liabilities',
-    # ══════════════════════════════════════════════════════════════════════
-    # S100 — BALANCE SHEET: EQUITY
-    # ══════════════════════════════════════════════════════════════════════
-    '3500': 'Common shares',
-    '3520': 'Preferred shares',
-    '3540': 'Contributed surplus',
-    '3560': 'Other paid-in capital',
-    '3600': 'Retained earnings/deficit',
-    '3620': 'Total equity',
-    '3640': 'Total liabilities and equity',
-    # Retained earnings detail
-    '3660': 'Retained earnings — start of year',
-    '3680': 'Net income/loss',
-    '3700': 'Dividends declared',
-    '3701': 'Cash dividends',
-    '3720': 'Other adjustments to retained earnings',
-    '3849': 'Retained earnings — end of year',
-    # ══════════════════════════════════════════════════════════════════════
-    # S125 — INCOME STATEMENT: REVENUE
-    # ══════════════════════════════════════════════════════════════════════
-    '8000': 'Trade sales of goods and services',
-    '8020': 'Sales of natural resources',
-    '8040': 'Real estate sales',
-    '8070': 'Other trade revenue',
-    '8089': 'Rental revenue',
-    '8090': 'Interest and investment revenue',
-    '8091': 'Interest from foreign sources',
-    '8092': 'Interest from Canadian government bonds',
-    '8094': 'Interest from other Canadian sources',
-    '8095': 'Dividend income',
-    '8096': 'Dividends from taxable Canadian corporations',
-    '8097': 'Dividends from foreign corporations',
-    '8100': 'Royalty income',
-    '8102': 'Securities interest',
-    '8110': 'Commission revenue',
-    '8140': 'Net rental income/loss',
-    '8141': 'Gross rental revenue',
-    '8142': 'Rental expenses',
-    '8150': 'Management fees earned',
-    '8160': 'Service revenue',
-    '8210': 'Realized gains/losses on disposition of assets',
-    '8211': 'Realized gains/losses on sale of investments',
-    '8212': 'Gain on disposition of capital property',
-    '8230': 'Foreign exchange gains/losses',
-    '8231': 'Foreign exchange gain',
-    '8232': 'Foreign exchange loss',
-    '8235': 'Income/loss from partnerships',
-    '8240': 'Wage subsidies received',
-    '8242': 'Government assistance',
-    '8244': 'Research and development grants',
-    '8249': 'Expense recoveries',
-    '8250': 'Insurance proceeds',
-    '8260': 'Bad debts recovered',
-    '8270': 'Other revenue',
-    '8299': 'Total revenue',
-    # ══════════════════════════════════════════════════════════════════════
-    # S125 — INCOME STATEMENT: COST OF GOODS SOLD
-    # ══════════════════════════════════════════════════════════════════════
-    '8300': 'Cost of goods sold',
-    '8301': 'Opening inventory',
-    '8302': 'Purchases, raw materials',
-    '8303': 'Direct wages',
-    '8304': 'Manufacturing overhead',
-    '8305': 'Closing inventory',
-    '8320': 'Subcontracts — COGS',
-    '8340': 'Direct material costs',
-    '8360': 'Direct labour costs',
-    '8380': 'Manufacturing overhead costs',
-    '8500': 'Gross profit',
-    '8518': 'Total cost of goods sold',
-    '8519': 'Gross profit / net of COGS',
-    # ══════════════════════════════════════════════════════════════════════
-    # S125 — INCOME STATEMENT: OPERATING EXPENSES
-    # ══════════════════════════════════════════════════════════════════════
-    '8520': 'Advertising and promotion',
-    '8521': 'Advertising',
-    '8522': 'Donations and gifts',
-    '8523': 'Meals and entertainment',
-    '8570': 'Bad debts expense',
-    '8571': 'Provision for bad debts',
-    '8590': 'Employee benefits',
-    '8620': 'Delivery, shipping, express',
-    '8621': 'Freight and cartage',
-    '8640': 'Fuel costs',
-    '8670': 'Amortization of tangible capital assets',
-    '8671': 'Amortization of buildings',
-    '8672': 'Amortization of equipment',
-    '8673': 'Amortization of vehicles',
-    '8680': 'Amortization of intangible capital assets',
-    '8690': 'Insurance',
-    '8691': 'Life insurance premiums',
-    '8692': 'Business insurance',
-    '8693': 'Vehicle insurance',
-    '8710': 'Interest and bank charges',
-    '8711': 'Interest on short-term debt',
-    '8712': 'Interest on long-term debt',
-    '8713': 'Interest on mortgage',
-    '8714': 'Interest on capital leases',
-    '8715': 'Bank charges',
-    '8716': 'Credit card charges',
-    '8760': 'Business taxes, licences, memberships',
-    '8761': 'Business licence fees',
-    '8762': 'Professional membership dues',
-    '8764': 'Penalties and fines',
-    '8810': 'Office expenses',
-    '8811': 'Office supplies',
-    '8812': 'Postage and courier',
-    '8813': 'Printing and stationery',
-    '8814': 'Computer and IT expenses',
-    '8860': 'Professional fees',
-    '8861': 'Accounting and auditing',
-    '8862': 'Legal fees',
-    '8863': 'Consulting fees',
-    '8869': 'Brokerage and custodial fees',
-    '8870': 'Management and administration fees',
-    '8871': 'Management salaries',
-    '8910': 'Rent',
-    '8911': 'Rent — real property',
-    '8912': 'Equipment rental',
-    '8960': 'Repairs and maintenance',
-    '8961': 'Building maintenance',
-    '8962': 'Equipment repairs',
-    '9010': 'Research and development',
-    '9060': 'Salaries, wages and benefits',
-    '9061': 'Salaries and wages',
-    '9062': 'Commissions paid',
-    '9063': 'Employee benefits — employer portion',
-    '9064': 'CPP contributions — employer',
-    '9065': 'EI premiums — employer',
-    '9066': 'Workers compensation',
-    '9068': 'Director fees',
-    '9100': 'Security',
-    '9130': 'Subcontracts',
-    '9131': 'Subcontractor fees',
-    '9150': 'Supplies',
-    '9180': 'Property taxes',
-    '9200': 'Travel expenses',
-    '9201': 'Travel — transportation',
-    '9202': 'Travel — accommodation',
-    '9203': 'Travel — meals',
-    '9220': 'Utilities',
-    '9221': 'Electricity',
-    '9222': 'Water',
-    '9223': 'Natural gas',
-    '9224': 'Telephone and telecommunications',
-    '9225': 'Internet',
-    '9270': 'Motor vehicle expenses (not CCA)',
-    '9271': 'Fuel and oil — vehicles',
-    '9272': 'Vehicle repairs and maintenance',
-    '9273': 'Vehicle licence and registration',
-    '9274': 'Vehicle insurance',
-    '9275': 'Capital cost allowance (CCA)',
-    '9276': 'Terminal loss',
-    '9277': 'Recapture of CCA',
-    '9281': 'Motor vehicle expenses — total',
-    '9284': 'Other expenses',
-    '9285': 'Miscellaneous expenses',
-    '9286': 'Warranty expense',
-    '9290': 'Loss on disposal of assets',
-    # Totals
-    '9367': 'Total operating expenses',
-    '9368': 'Total expenses',
-    '9369': 'Net non-farming income',
-    # ══════════════════════════════════════════════════════════════════════
-    # S125 — OTHER / TAX
-    # ══════════════════════════════════════════════════════════════════════
-    '9370': 'Net farming income',
-    '9600': 'Net partnership income',
-    '9898': 'Extraordinary items',
-    '9970': 'Net income/loss before taxes and extraordinary items',
-    '9990': 'Current income taxes',
-    '9991': 'Federal income tax',
-    '9992': 'Provincial income tax',
-    '9995': 'Future/deferred income tax expense',
-    '9999': 'Net income/loss after taxes and extraordinary items',
-}
+# ─── GIFI: the CRA's list (v170) ─────────────────────────────────────
+# gifi.py is RC4088 Rev. 23 Appendix A in full (766 codes) — the authority.
+# It replaced a 264-code partial table that carried wrong titles (9270 read
+# "Motor vehicle", 9275 "CCA") and 42 codes that are not in the guide.
+import gifi as _gifi
+GIFI_CODES = _gifi.CODES
+
+# ─── Which GridTRX, which book ───────────────────────────────────────
+# GRID_RELEASE is this program's release number. Bump it with every cut.
+#
+# BOOK_FORMAT is the shape of the books THIS program writes. It is stamped in
+# the file itself (SQLite's own user_version slot), and a program whose
+# BOOK_FORMAT is LOWER than the stamp refuses to open the book: older code
+# would post to it without knowing what has been added since (a new column it
+# leaves blank, a log it doesn't write, a rule it doesn't hold), and nothing
+# would say so. Bump BOOK_FORMAT when older code must not write a book this
+# code has touched: any change to SCHEMA or _ensure_columns, or a new rule
+# the books must keep. Not for a report, a door or a fix that leaves the
+# file's shape alone.
+#   0  unstamped: legacy books
+#   1  current stamped format
+GRID_RELEASE = 200
+BOOK_FORMAT = 1
 
 DB_PATH = None
 _wal_set = set()        # db paths already switched to WAL this process (WAL is persistent on the file)
@@ -344,6 +48,14 @@ def set_db_path(path):
     # closed another process may have written them (the lock only guards the
     # OPEN books), so the counters must be re-read from the file.
     _gens_mirror['path'] = None
+    # v182: and every cache keyed by PATH. A restore (or any copy) can put a
+    # different file at the same path; its counters can even repeat ones a
+    # cache saw, with different books behind them. A stale balance on a
+    # statement is the worst kind of wrong, so opening always starts cold.
+    _balances_cache.clear()
+    _trace_cache.clear()
+    if path:
+        _wal_set.discard(path)
 
 @contextmanager
 def get_db():
@@ -391,7 +103,7 @@ def get_db():
 
 def init_db(path, force_lock=False):
     """THE single way to open a set of books — all three interfaces call this.
-    LAP shell discipline, in order: Check Books (integrity gate), Backup Books
+    Open discipline, in order: Check Books (integrity gate), Backup Books
     (daily snapshot of the file exactly as it was opened, BEFORE any migration
     touches it), then open/migrate.
 
@@ -401,11 +113,25 @@ def init_db(path, force_lock=False):
     global _backup_note, _re_repair
     _backup_note = ''
     _re_repair = []
+    # v182: a books.db of 0 bytes is not "new books" — it is books that are
+    # missing (a sync still landing, a failed copy). Building a fresh schema
+    # into it would overwrite the path with empty books, and a sync would carry
+    # the empty shell up as the truth. New books come from a path that does not
+    # exist yet (create_starter_books, the converters).
+    if os.path.exists(path) and os.path.getsize(path) == 0:
+        snaps = list_backups(path)
+        raise ValueError(
+            f"'{os.path.basename(path)}' is EMPTY (0 bytes), so these are not "
+            f"books Grid can open, and Grid will not build fresh books over it. "
+            f"If the folder is still syncing, wait and try again. Otherwise "
+            + (f"restore the newest snapshot ({os.path.basename(snaps[-1])}) with "
+               f"the restore command." if snaps else
+               "recover the file from your own backups."))
     acquire_books_lock(path, force=force_lock)   # ONE opener per set of books
     set_db_path(path)
     existing = os.path.exists(path) and os.path.getsize(path) > 0
     if existing:
-        # Integrity gate (LAP file check): a damaged file must be refused BEFORE
+        # Integrity gate: a damaged file must be refused BEFORE
         # anything writes to it — working on it makes recovery worse. Badly
         # mangled files make quick_check itself raise — same refusal.
         try:
@@ -431,13 +157,26 @@ def init_db(path, force_lock=False):
         if ok != 'ok':
             set_db_path(None)
             snaps = list_backups(path)
-            where = (f"restore the newest snapshot beside it "
-                     f"({os.path.basename(snaps[-1])})" if snaps else
+            where = (f"restore the newest snapshot ({os.path.basename(snaps[-1])}) "
+                     f"with the restore command (CLI: restore <snapshot>), which "
+                     f"sets this file aside. Never copy a snapshot over books.db "
+                     f"by hand while books.db-wal sits beside it" if snaps else
                      "there is NO snapshot beside it yet — recover this file "
                      "from your own backups")
             raise ValueError(
                 f"'{os.path.basename(path)}' FAILED its integrity check: {ok}. "
                 f"Do NOT keep working on this file — {where}.")
+        # v198 version gate: a book a NEWER Grid has worked is refused here,
+        # before the snapshot or any migration writes to it.
+        fmt, made_by = book_stamp()
+        if fmt > BOOK_FORMAT:
+            set_db_path(None)
+            raise ValueError(
+                f"'{os.path.basename(path)}' was last worked by a NEWER GridTRX "
+                f"(release {made_by or '?'}, book format {fmt}). This program is "
+                f"GridTRX release {GRID_RELEASE} (book format {BOOK_FORMAT}) and would "
+                f"post to it without knowing what has changed since. Nothing was "
+                f"written. Open it with the current GridTRX release.")
         try:
             snap = backup_books()          # daily; no-op if today's exists
             if snap:
@@ -451,12 +190,19 @@ def init_db(path, force_lock=False):
             db.executescript(SCHEMA)
         _ensure_columns()
         _ensure_data_gens()
-        migrate_re_computed()   # LAP-style RE rewire; idempotent, no-op once clean / on a fresh db.
+        migrate_re_computed()   # Perpetual RE rewire; idempotent, no-op once clean / on a fresh db.
                                 # Lives here so MCP/CLI/Flask all see the SAME migrated structure.
         ensure_engagement_folders()   # Engagement File root (+ standard sections on fresh files)
+        drop_empty_duplicate_reports()  # v173: the empty 2nd AJE/TRX that `new` used to make
         ensure_trx_layout()           # TRX head: heading, TRX.OPEN, RE.OB — forced, self-healing
         ensure_fiscal_settings()      # ceiling derived from the year-end; legacy fy_end_date folded in
         ensure_aje_layout()           # AJE head: the heading; year journals below, operator's order
+        ensure_users()                # v189: the unnamed agent; the log's first line
+        _stamp_book()                 # v198: this book is now BOOK_FORMAT, seen by GRID_RELEASE
+        try:
+            current_actor()           # register who this process is, now, not mid-write
+        except ValueError:
+            pass                      # a refused name surfaces on its first write
     except sqlite3.OperationalError as e:
         if 'readonly' in str(e).lower() or 'locked' in str(e).lower():
             set_db_path(None)
@@ -466,7 +212,87 @@ def init_db(path, force_lock=False):
                 f"LOCAL — SQLite locking is not reliable over network shares.")
         raise
 
-# ─── Single-instance lock (LAP "books already in use") ─────────────
+# ─── Optional pinned dependency check ────────────────────────────────
+LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                         'requirements.lock')
+
+def parts_check(lock_file=None):
+    """Compare installed packages against an optional pinned lock file if one
+    is present beside the program. Standard library only: the CLI needs no
+    third-party installs.
+
+    Returns {'lock': path or '', 'proven': header note,
+             'differs': [(name, pinned, installed)],
+             'missing': [(name, pinned)], 'ok': no differs}."""
+    import re as _r
+    from importlib import metadata as _md
+    path = lock_file or LOCK_FILE
+    out = {'lock': '', 'proven': '', 'differs': [], 'missing': [], 'ok': True}
+    try:
+        lines = open(path, encoding='utf-8').read().splitlines()
+    except OSError:
+        return out
+    out['lock'] = path
+    for ln in lines:
+        ln = ln.strip()
+        if ln.startswith('# proven:'):
+            out['proven'] = ln[len('# proven:'):].strip()
+        if not ln or ln.startswith('#') or '==' not in ln:
+            continue
+        name, want = (s.strip() for s in ln.split('==', 1))
+        try:
+            have = _md.version(name)
+        except _md.PackageNotFoundError:
+            out['missing'].append((name, want))
+            continue
+        if _r.sub(r'[-_.]+', '-', have).lower() != _r.sub(r'[-_.]+', '-', want).lower():
+            out['differs'].append((name, want, have))
+    out['ok'] = not out['differs']
+    return out
+
+
+def parts_warning():
+    """One line for a startup banner when the installed set is not the proven
+    one; '' when it is (or there is no lock file to compare against)."""
+    pc = parts_check()
+    if pc['ok']:
+        return ''
+    shown = ', '.join(f"{n} {h} (proven {w})" for n, w, h in pc['differs'][:4])
+    more = f" and {len(pc['differs']) - 4} more" if len(pc['differs']) > 4 else ''
+    return (f"Installed packages differ from the pinned set: {shown}{more}. "
+            f"CLI `version` lists every difference.")
+
+
+# ─── The book's stamp ─────────────────────────────────────────────────
+def book_stamp():
+    """(book_format, newest GridTRX release that opened it) for the OPEN path.
+    (0, 0) on an unstamped book. Reads only."""
+    with get_db() as db:
+        fmt = db.execute("PRAGMA user_version").fetchone()[0]
+        try:
+            row = db.execute("SELECT value FROM meta WHERE key='grid_release'").fetchone()
+        except sqlite3.OperationalError:      # no meta table: not a Grid book yet
+            row = None
+    try:
+        rel = int(row[0]) if row else 0
+    except (TypeError, ValueError):
+        rel = 0
+    return fmt, rel
+
+
+def _stamp_book():
+    """Raise the stamp to this program's, never lower it. Writes only when it
+    moves, so an open by the same release changes nothing here."""
+    fmt, rel = book_stamp()
+    with get_db() as db:
+        if fmt < BOOK_FORMAT:
+            db.execute(f"PRAGMA user_version = {int(BOOK_FORMAT)}")
+        if rel < GRID_RELEASE:
+            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('grid_release', ?)",
+                       (str(GRID_RELEASE),))
+
+
+# ─── Single-instance lock ("books already in use") ───────────────────
 # DOS-style: ONE opener per set of books, ever. A plain-text lock file sits
 # beside the db while it is open; a second opener — another Grid window,
 # the CLI, an MCP agent, another machine — is refused with an error that
@@ -550,7 +376,7 @@ class BooksLocked(ValueError):
     """These books are held by someone else — WITH the way in.
 
     Still a ValueError, so every existing caller keeps catching it; the extra
-    fields let an interface draw the classic lock screen instead of a dead end."""
+    fields let an interface draw the lock screen instead of a dead end."""
     def __init__(self, headline, detail, door, state, info, lock_path, warn=''):
         pid, host = info.get('pid', '?'), info.get('host', '?')
         prog, started = info.get('prog', 'Grid'), info.get('started', '?')
@@ -680,10 +506,10 @@ def release_books_lock():
 import atexit as _atexit
 _atexit.register(release_books_lock)
 
-# ─── Backups (LAP "Backup Books" / "Check Books") ──────────────────
+# ─── Backups ("Backup Books" / "Check Books") ────────────────────────
 # Every snapshot is a complete, checkpointed, integrity-verified, SINGLE-FILE
 # copy of the books in backups/ beside the db. Restore = open (or copy back)
-# a snapshot. Box carries the folder offsite; snapshots are the restore points
+# a snapshot; snapshots are the local restore points.
 # that don't depend on Box catching the db+WAL pair at a consistent moment.
 BACKUP_KEEP = 30        # ≈ a month of daily restore points per set of books
 _backup_note = ''       # set at open; UIs surface it as a status line
@@ -778,6 +604,112 @@ def backup_status():
         'error': _backup_note.startswith('BACKUP FAILED'),
     }
 
+def restore_backup(db_path, snapshot):
+    """v182 — put a snapshot back as the books: the ONE safe way.
+
+    Copying a snapshot over books.db by hand is NOT a restore while a
+    books.db-wal sits beside it: SQLite replays that WAL onto the copy, so the
+    "restored" books come back WITH the work the restore was meant to remove,
+    and pass every check (the outside review, 2026-10-25). This door closes the
+    books if this process has them open, refuses if anything else holds them,
+    checks the snapshot in full, MOVES the current books.db and its -wal/-shm
+    into backups/before-restore-<stamp>/ (nothing is deleted, so the restore
+    itself can be undone), then copies the snapshot in with nothing beside it.
+
+    snapshot: a file name from backups/ (or its full path). It must be one of
+    THESE books' snapshots. Returns {'restored', 'from', 'set_aside', 'moved'}."""
+    import shutil
+    path = os.path.abspath(db_path)
+    snaps = [os.path.abspath(p) for p in list_backups(path)]
+    snap = os.path.abspath(snapshot if os.path.isabs(snapshot)
+                           else os.path.join(_backup_dir(path), snapshot))
+    if snap not in snaps:
+        have = ', '.join(os.path.basename(p) for p in snaps[-5:]) or 'none yet'
+        raise ValueError(f"'{snapshot}' is not a snapshot of these books "
+                         f"(newest: {have}).")
+    # immutable: read it without creating -wal/-shm beside the snapshot
+    chk = sqlite3.connect(f'file:{snap}?mode=ro&immutable=1', uri=True)
+    try:
+        ok = chk.execute('PRAGMA integrity_check').fetchone()[0]
+    except sqlite3.DatabaseError as e:
+        ok = str(e)
+    finally:
+        chk.close()
+    if ok != 'ok':
+        raise ValueError(f"{os.path.basename(snap)} failed its integrity check "
+                         f"({ok}). Pick another snapshot.")
+    who = None
+    if DB_PATH and os.path.abspath(DB_PATH) == path:
+        try:
+            who = current_actor()
+        except ValueError:
+            pass
+    if DB_PATH and os.path.abspath(DB_PATH) == path:
+        checkpoint_books()
+        set_db_path(None)                 # releases this process's lock
+    held = books_lock_state(path)
+    if held is not None:
+        raise ValueError(f"These books are open somewhere else, so they cannot "
+                         f"be restored now. {held}")
+    stamp = datetime.now().strftime('%Y%m%d-%H%M%S')
+    aside = os.path.join(_backup_dir(path), f'before-restore-{stamp}')
+    n = 1
+    while os.path.exists(aside):
+        aside = os.path.join(_backup_dir(path), f'before-restore-{stamp}-{n}')
+        n += 1
+    os.makedirs(aside)
+    moved = []
+    for suffix in ('', '-wal', '-shm'):
+        if os.path.exists(path + suffix):
+            shutil.move(path + suffix, os.path.join(aside, os.path.basename(path + suffix)))
+            moved.append(os.path.basename(path + suffix))
+    tmp = path + '.restoring'
+    shutil.copy2(snap, tmp)
+    os.replace(tmp, path)
+    _carry_audit(path, os.path.join(aside, os.path.basename(path)), who, os.path.basename(snap))
+    return {'restored': path, 'from': os.path.basename(snap),
+            'set_aside': aside, 'moved': moved}
+
+def _carry_audit(path, prior_path, who, snap_name):
+    """v189: a restore rewinds the books, never the log. The snapshot's log
+    is a prefix of the log being set aside (rows are only ever appended), so
+    the rows after it are carried across, the users with them, and the
+    restore itself is the next line."""
+    con = sqlite3.connect(path)
+    note = ''
+    try:
+        con.executescript(SCHEMA)
+        if os.path.exists(prior_path):
+            try:
+                con.execute("ATTACH DATABASE ? AS prior", (prior_path,))
+                names = {r[0] for r in con.execute("SELECT name FROM prior.sqlite_master")}
+                if 'audit' in names:
+                    top = con.execute("SELECT COALESCE(MAX(id), 0) FROM main.audit").fetchone()[0]
+                    con.execute("INSERT INTO main.audit SELECT * FROM prior.audit WHERE id > ?", (top,))
+                if 'users' in names:
+                    con.execute("INSERT OR IGNORE INTO main.users SELECT * FROM prior.users")
+                con.commit()
+            except sqlite3.DatabaseError as e:
+                # Books too damaged to read are exactly when a restore happens.
+                # The restore must still work; the gap is said, not hidden.
+                con.rollback()
+                note = (f" The log after the snapshot could NOT be carried across: the books "
+                        f"set aside are unreadable ({e}).")
+            finally:
+                try:
+                    con.execute("DETACH DATABASE prior")
+                except sqlite3.DatabaseError:
+                    pass
+        w = who or {'id': '', 'initials': '', 'role': ''}
+        con.execute("INSERT INTO audit(user_id, initials, role, door, action, summary) "
+                    "VALUES(?,?,?,?,'restore',?)",
+                    (w['id'], w['initials'], w['role'], _actor['door'],
+                     f"books restored from snapshot {snap_name}; the books before it are in "
+                     f"backups/{os.path.basename(os.path.dirname(prior_path))}/." + note))
+        con.commit()
+    finally:
+        con.close()
+
 def checkpoint_books():
     """Fold the WAL into the main db file (best-effort). Called on close so the
     cloud-synced single .db file is complete at rest."""
@@ -800,6 +732,11 @@ def _ensure_columns():
             # '' = manual entry; 'imp-YYYYMMDD-HHMMSS' = tagged file import.
             # The tag is what makes an import a deletable unit (delete-and-redo).
             db.execute("ALTER TABLE transactions ADD COLUMN import_batch TEXT DEFAULT ''")
+        if 'created_by' not in txn_cols:
+            # v189: user ids (users.id). '' = posted before the log started.
+            db.execute("ALTER TABLE transactions ADD COLUMN created_by TEXT DEFAULT ''")
+            db.execute("ALTER TABLE transactions ADD COLUMN changed_by TEXT DEFAULT ''")
+            db.execute("ALTER TABLE transactions ADD COLUMN changed_at TEXT DEFAULT ''")
         # Indexed HERE, not in SCHEMA: the column arrives by ALTER above, and a
         # CREATE INDEX on a column that does not exist yet aborts the whole
         # schema script. opening_batch() probes this on every home page load.
@@ -808,8 +745,20 @@ def _ensure_columns():
         acct_cols = {r[1] for r in db.execute("PRAGMA table_info(accounts)").fetchall()}
         if 'gifi_code' not in acct_cols:
             db.execute("ALTER TABLE accounts ADD COLUMN gifi_code TEXT DEFAULT ''")
+        if 'gifi_code_else' not in acct_cols:
+            # v171: the second code of an asset/liability PAIR, for a balance
+            # that can sit on either side (due to/from related, shareholder
+            # loan, bank overdraft). The export files a debit balance on the
+            # pair's asset code and a credit on its liability code.
+            # '' = one code whatever the balance.
+            db.execute("ALTER TABLE accounts ADD COLUMN gifi_code_else TEXT DEFAULT ''")
+        if 'interco_book' not in acct_cols:
+            # The related company's books (its ID, e.g. ACME001, or a
+            # path) and the matching account there. A linked pair must agree.
+            db.execute("ALTER TABLE accounts ADD COLUMN interco_book TEXT DEFAULT ''")
+            db.execute("ALTER TABLE accounts ADD COLUMN interco_account TEXT DEFAULT ''")
         if 'next_ref' not in acct_cols:
-            # LAP [Next Ref#]: >0 = auto-numbered references for manual entry on
+            # Auto-numbered references [Next Ref#]: >0 = auto-numbered for manual entry on
             # this account (cheque/invoice numbers); 0 = off (random refs).
             db.execute("ALTER TABLE accounts ADD COLUMN next_ref INTEGER DEFAULT 0")
         if 'leadsheet' not in acct_cols:
@@ -822,7 +771,7 @@ def _ensure_columns():
         ri_cols = {r[1] for r in db.execute("PRAGMA table_info(report_items)").fetchall()}
         if 'ref_mark' not in ri_cols:
             # The red pencil: working-paper index mark (E-1, B-2.1) shown beside
-            # the numbers on statements — the manual reference legacy programs never had.
+            # the numbers on statements.
             db.execute("ALTER TABLE report_items ADD COLUMN ref_mark TEXT DEFAULT ''")
         if 'system' not in acct_cols:
             # Grid MAINTAINS this account: it is created, positioned and posted
@@ -835,6 +784,13 @@ def _ensure_columns():
             # value is the perpetual balance of <ACCT> as of the report period start/end
             # (used for the computed Opening/Closing Retained Earnings lines).
             db.execute("ALTER TABLE accounts ADD COLUMN computed TEXT DEFAULT ''")
+        lh_cols = {r[1] for r in db.execute("PRAGMA table_info(lock_history)").fetchall()}
+        if lh_cols and 'accepted_fp' not in lh_cols:
+            # v175: the operator's "this window's change was meant", recorded
+            # like the reopen itself (lock <date> --accept "<reason>").
+            for col, typ in (('accepted_at', "TEXT DEFAULT ''"), ('accepted_note', "TEXT DEFAULT ''"),
+                             ('accepted_fp', "TEXT DEFAULT ''"), ('accepted_count', 'INTEGER DEFAULT 0')):
+                db.execute(f"ALTER TABLE lock_history ADD COLUMN {col} {typ}")
 
 def _ensure_data_gens():
     """Two in-file generation counters, bumped by TRIGGERS so no write path can
@@ -995,7 +951,429 @@ CREATE TABLE IF NOT EXISTS wp_folders (
     parent_id INTEGER,
     sort INTEGER DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS lock_history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT DEFAULT (datetime('now','localtime')),
+    from_date TEXT DEFAULT '',
+    to_date TEXT DEFAULT '',
+    via TEXT DEFAULT '',
+    fingerprint TEXT DEFAULT '',
+    txn_count INTEGER DEFAULT 0,
+    accepted_at TEXT DEFAULT '',
+    accepted_note TEXT DEFAULT '',
+    accepted_fp TEXT DEFAULT '',
+    accepted_count INTEGER DEFAULT 0
+);
+
+-- v188: pinned balances. A sticky note on one line's running balance; posts
+-- nothing. No foreign key to lines on purpose: a pin outlives its line so a
+-- deletion shows as 'gone' instead of the pin quietly vanishing. date and
+-- description record where it sat, for that case.
+CREATE TABLE IF NOT EXISTS pins (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    line_id INTEGER NOT NULL UNIQUE,
+    amount INTEGER NOT NULL,
+    memo TEXT DEFAULT '',
+    date TEXT DEFAULT '',
+    description TEXT DEFAULT '',
+    created_at TEXT DEFAULT (datetime('now','localtime')),
+    updated_at TEXT DEFAULT (datetime('now','localtime'))
+);
+CREATE INDEX IF NOT EXISTS idx_pins_acct ON pins(account_id);
+
+-- v189: who did what. A user is a permanent random id (never reused: a user
+-- who leaves is retired, not deleted), a role, a name and unique initials.
+-- Slots 1-3 are people, 4-6 agents; slot 0 is the unnamed agent ('AI').
+-- edit_date: this user cannot add, change or delete anything dated on or
+-- before it (the lock date is the floor for everyone).
+CREATE TABLE IF NOT EXISTS users (
+    id TEXT PRIMARY KEY,
+    slot INTEGER NOT NULL DEFAULT 0,
+    role TEXT NOT NULL CHECK(role IN ('human','ai')),
+    name TEXT NOT NULL,
+    initials TEXT NOT NULL,
+    edit_date TEXT DEFAULT '',
+    password_hash TEXT DEFAULT '',
+    active INTEGER DEFAULT 1,
+    created_at TEXT DEFAULT (datetime('now','localtime'))
+);
+
+-- v189: the audit log. One row per change, written in the SAME database
+-- transaction as the change, so a row exists exactly when the change does.
+-- Initials and role are copied in so a row reads the same forever.
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT DEFAULT (datetime('now','localtime')),
+    user_id TEXT DEFAULT '',
+    initials TEXT DEFAULT '',
+    role TEXT DEFAULT '',
+    door TEXT DEFAULT '',
+    action TEXT NOT NULL,
+    txn_id INTEGER,
+    batch TEXT DEFAULT '',
+    summary TEXT DEFAULT '',
+    detail TEXT DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_audit_txn ON audit(txn_id);
+-- Append-only through every connection, ours or anyone's.
+CREATE TRIGGER IF NOT EXISTS audit_no_update BEFORE UPDATE ON audit
+BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
+CREATE TRIGGER IF NOT EXISTS audit_no_delete BEFORE DELETE ON audit
+BEGIN SELECT RAISE(ABORT, 'The audit log is append-only.'); END;
 """
+
+# ─── Users and the audit log ───────────────────────────────────────
+# "Who made this change" — answered on every row, through every door.
+#
+# WHO is decided by the DOOR, never by what a caller says about itself: the
+# browser is the person at this machine (the install's "signs as" name, e.g.
+# Jane Doe → JD); the CLI and MCP are agents. An agent may NAME itself (GRID_AGENT,
+# e.g. "Claude"), which registers it as an AI user the first time it acts, but
+# it can never be a person: initials are unique, so an agent calling itself
+# "Jane Doe" is refused rather than stamped JD. An agent that names nobody is
+# the unnamed agent, 'AI'. Users live in the books (users table), each with a
+# permanent random id; the log stores the id, the initials are the label.
+#
+# WHAT is the audit table, written in the same database transaction as the
+# change it records, append-only by trigger. Every transaction also carries
+# created_by / changed_by / changed_at, so "who posted this" is on the row.
+#
+# The honest limit (README says it too): this guards GridTRX's doors, not the
+# file. Anyone who can write the books file directly can go around it.
+ROLE_HUMAN, ROLE_AI = 'human', 'ai'
+UNNAMED_AI = 'u-ai'
+USER_SLOTS = {ROLE_HUMAN: (1, 2, 3), ROLE_AI: (4, 5, 6)}
+
+# The actor this PROCESS acts as: one door per process (the browser server,
+# a CLI run, an MCP server), so a module setting, not per-thread. Resolved to
+# a users row lazily, per set of books (ids belong to the books).
+_actor = {'name': '', 'role': ROLE_AI, 'door': 'direct'}
+_actor_user = {'path': None, 'user': None}
+
+def act_as(name='', role=ROLE_AI, door='direct'):
+    """Set who this process acts as. role 'human' only from the browser door;
+    name '' with role 'ai' = the unnamed agent."""
+    if role not in (ROLE_HUMAN, ROLE_AI):
+        raise ValueError(f"role must be 'human' or 'ai', not {role!r}")
+    name = ' '.join((name or '').split())
+    if (name, role, door) != (_actor['name'], _actor['role'], _actor['door']):
+        _actor.update({'name': name, 'role': role, 'door': door})
+        _actor_user.update({'path': None, 'user': None})
+
+def initials_for(name):
+    """'Jane Doe' → JD, 'Alex S' → AS, one word 'Claude' → CL."""
+    words = [w for w in (name or '').replace('.', ' ').split() if w[:1].isalnum()]
+    if len(words) >= 2:
+        return ''.join(w[0] for w in words)[:3].upper()
+    return (words[0][:2] if words else '').upper()
+
+def _new_user_id(db):
+    import secrets
+    while True:
+        uid = 'u-' + secrets.token_hex(3)
+        if not db.execute("SELECT 1 FROM users WHERE id=?", (uid,)).fetchone():
+            return uid
+
+def _ensure_unnamed_ai(db):
+    if not db.execute("SELECT 1 FROM users WHERE id=?", (UNNAMED_AI,)).fetchone():
+        db.execute("INSERT INTO users(id, slot, role, name, initials) VALUES(?,0,'ai',"
+                   "'Unnamed agent','AI')", (UNNAMED_AI,))
+
+def _register(db, name, role):
+    """The users row for (name, role), created on first use. Refused when the
+    initials belong to someone else, or every slot for that role is taken."""
+    _ensure_unnamed_ai(db)
+    if role == ROLE_AI and not name:
+        return dict(db.execute("SELECT * FROM users WHERE id=?", (UNNAMED_AI,)).fetchone())
+    if role == ROLE_HUMAN and not name:
+        name = 'Operator'
+    row = db.execute("SELECT * FROM users WHERE active=1 AND role=? AND lower(name)=lower(?)",
+                     (role, name)).fetchone()
+    if row:
+        return dict(row)
+    ini = initials_for(name)
+    if not ini:
+        raise ValueError(f"'{name}' has no initials to sign with. Use a name with letters in it.")
+    clash = db.execute("SELECT * FROM users WHERE active=1 AND initials=?", (ini,)).fetchone()
+    if clash:
+        who = 'a person' if clash['role'] == ROLE_HUMAN else 'an agent'
+        raise ValueError(f"Refused: the initials {ini} already belong to {clash['name']} "
+                         f"({who}, {clash['id']}). "
+                         + ("An agent cannot sign as a person. " if role == ROLE_AI
+                            and clash['role'] == ROLE_HUMAN else '')
+                         + "Use a different name (GRID_AGENT for an agent).")
+    used = {r['slot'] for r in db.execute("SELECT slot FROM users WHERE active=1 AND role=?", (role,))}
+    free = [s for s in USER_SLOTS[role] if s not in used]
+    if not free:
+        kind = 'people' if role == ROLE_HUMAN else 'agents'
+        raise ValueError(f"Refused: all {len(USER_SLOTS[role])} slots for {kind} are taken in these "
+                         f"books. Retire one in Options > Users first.")
+    uid = _new_user_id(db)
+    db.execute("INSERT INTO users(id, slot, role, name, initials) VALUES(?,?,?,?,?)",
+               (uid, free[0], role, name, ini))
+    _audit(db, 'user', summary=f"user added: {ini} {name} ({role}, slot {free[0]}, {uid})",
+           detail={'user': uid}, who={'id': uid, 'initials': ini, 'role': role})
+    return dict(db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone())
+
+def current_actor(db=None):
+    """The users row this process acts as, plus 'door'. Registers it on first
+    use in these books (needs `db` to write; any write path has one)."""
+    if _actor_user['path'] != DB_PATH or not _actor_user['user']:
+        if db is not None:
+            u = _register(db, _actor['name'], _actor['role'])
+        else:
+            with get_db() as db2:
+                u = _register(db2, _actor['name'], _actor['role'])
+        _actor_user.update({'path': DB_PATH, 'user': u})
+    return {**_actor_user['user'], 'door': _actor['door']}
+
+def _forget_actor():
+    _actor_user.update({'path': None, 'user': None})
+
+def _audit(db, action, txn_id=None, batch='', summary='', detail=None, who=None):
+    """Write one audit row on the caller's connection: it commits or rolls
+    back WITH the change it records."""
+    import json as _json
+    a = who or current_actor(db)
+    db.execute("INSERT INTO audit(user_id, initials, role, door, action, txn_id, batch, summary, detail) "
+               "VALUES(?,?,?,?,?,?,?,?,?)",
+               (a['id'], a['initials'], a['role'], _actor['door'], action, txn_id, batch or '',
+                summary, _json.dumps(detail, default=str) if detail else ''))
+
+def _txn_snapshot(db, txn_id):
+    """A transaction as words and numbers, for before/after."""
+    t = db.execute("SELECT id, date, reference, description FROM transactions WHERE id=?",
+                   (txn_id,)).fetchone()
+    if not t:
+        return None
+    lines = [[r['name'], r['amount'], r['description'] or '']
+             for r in db.execute("""SELECT a.name, l.amount, l.description FROM lines l
+                                    JOIN accounts a ON a.id=l.account_id
+                                    WHERE l.transaction_id=? ORDER BY l.sort_order, l.id""",
+                                 (txn_id,))]
+    return {'date': t['date'], 'ref': t['reference'] or '', 'desc': t['description'] or '',
+            'lines': lines}
+
+def _snap_words(s):
+    if not s:
+        return '(none)'
+    legs = ' / '.join(f"{n} {fmt_amount_plain(c)}" for n, c, _ in s['lines'])
+    return f"{s['date']} {s['ref']} {s['desc'][:40]}: {legs}"
+
+def _audit_post(db, txn_id, action='post'):
+    s = _txn_snapshot(db, txn_id)
+    _audit(db, action, txn_id, summary=f"{action} #{txn_id} {_snap_words(s)}", detail={'after': s})
+
+def _audit_edit(db, txn_id, before, action='edit'):
+    """Stamp changed_by and log before/after — only when something changed."""
+    after = _txn_snapshot(db, txn_id)
+    if after == before:
+        return False
+    a = current_actor(db)
+    db.execute("UPDATE transactions SET changed_by=?, changed_at=datetime('now','localtime') WHERE id=?",
+               (a['id'], txn_id))
+    _audit(db, action, txn_id, summary=f"{action} #{txn_id} was {_snap_words(before)}; "
+                                       f"now {_snap_words(after)}",
+           detail={'before': before, 'after': after})
+    return True
+
+def _audit_delete(db, txn_id, before, action='delete', batch=''):
+    _audit(db, action, txn_id, batch=batch,
+           summary=f"{action} #{txn_id} {_snap_words(before)}", detail={'before': before})
+
+# v197: an account's own fields, the ones a person or an agent sets on purpose.
+# Field name -> the word the log uses for it.
+ACCOUNT_FIELDS = {
+    'description': 'description',
+    'account_number': 'number',
+    'gifi_code': 'GIFI',
+    'gifi_code_else': 'GIFI else',
+    'leadsheet': 'lead sheet',
+    'normal_balance': 'normal balance',
+    'interco_book': 'related-company book',
+    'interco_account': 'related-company account',
+}
+
+def _set_account_fields(db, account_id, **fields):
+    """v197: THE write for an account's own fields (ACCOUNT_FIELDS). Every door
+    that changes one comes here, on its own connection, so the change and its
+    audit row commit or roll back together. One 'account' row per field that
+    actually changes: who (the actor), the account, the field, before, after.
+    A value of None means leave that field alone; a write that changes nothing
+    writes nothing and logs nothing. Returns the fields changed."""
+    bad = set(fields) - set(ACCOUNT_FIELDS)
+    if bad:
+        raise ValueError(f"Not an account field this door sets: {', '.join(sorted(bad))}")
+    row = db.execute("SELECT * FROM accounts WHERE id=?", (account_id,)).fetchone()
+    if not row:
+        raise ValueError(f"Account not found: id {account_id}")
+    changed = [(f, str(row[f] or ''), str(v)) for f, v in fields.items()
+               if v is not None and str(row[f] or '') != str(v)]
+    if not changed:
+        return []
+    db.execute(f"UPDATE accounts SET {', '.join(f + '=?' for f, _, _ in changed)} WHERE id=?",
+               [new for _, _, new in changed] + [account_id])
+    said = lambda v: f'"{v}"' if v else '(none)'
+    for f, old, new in changed:
+        _audit(db, 'account', summary=f"{row['name']} {ACCOUNT_FIELDS[f]}: {said(old)} -> {said(new)}",
+               detail={'account': row['name'], 'account_id': account_id, 'field': f,
+                       'before': old, 'after': new})
+    return [f for f, _, _ in changed]
+
+# Every action the log writes, for the doors that filter by one.
+AUDIT_ACTIONS = ('post', 'memo', 'post-batch', 'edit', 'recode', 'move', 'delete', 'delete-aje',
+                 'delete-batch', 'account', 'lock', 'lock-accept', 'pin', 'user', 'delete-report',
+                 'unlink-total', 'delete-total', 'restore', 'start')
+
+def _audit_batch_delete(db, batch_id, n):
+    r = db.execute("SELECT MIN(id) a, MAX(id) b, MIN(date) d1, MAX(date) d2 FROM transactions "
+                   "WHERE import_batch=?", (batch_id,)).fetchone()
+    _audit(db, 'delete-batch', batch=batch_id,
+           summary=f"deleted batch {batch_id}: {n} entr{'y' if n == 1 else 'ies'}, "
+                   f"#{r['a']}-#{r['b']}, dated {r['d1']} to {r['d2']}",
+           detail={'count': n, 'first_txn': r['a'], 'last_txn': r['b']})
+
+# Public names for the browser routes that edit on their own connection.
+txn_snapshot = _txn_snapshot
+audit_edit = _audit_edit
+
+def ensure_users():
+    """On every open: the unnamed agent exists, and a log that has never run
+    starts with one honest line about what was already there."""
+    with get_db() as db:
+        _ensure_unnamed_ai(db)
+        if not db.execute("SELECT 1 FROM audit LIMIT 1").fetchone():
+            n = db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+            _audit(db, 'start', summary=f"audit log started; {n} transaction(s) already on file "
+                                        f"(posted before the log, no author recorded)",
+                   who={'id': '', 'initials': '', 'role': ''})
+
+def get_users(include_retired=False):
+    with get_db() as db:
+        sql = "SELECT * FROM users" + ("" if include_retired else " WHERE active=1")
+        return [dict(r) for r in db.execute(sql + " ORDER BY slot, created_at")]
+
+def user_by_id(uid):
+    with get_db() as db:
+        r = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+    return dict(r) if r else None
+
+def _require_person(db):
+    a = current_actor(db)
+    if a['role'] != ROLE_HUMAN:
+        raise ValueError("Refused: only a person changes users (Options > Users in the browser). "
+                         "An agent cannot change who may do what.")
+    return a
+
+def set_user_edit_date(uid, edit_date):
+    """A person sets anyone's edit date ('' = none, only the lock applies)."""
+    edit_date = (edit_date or '').strip()
+    if edit_date:
+        nd = normalize_date(edit_date)
+        if not nd:
+            raise ValueError(f"'{edit_date}' is not a date. Use YYYY-MM-DD, or leave it blank.")
+        edit_date = nd
+    with get_db() as db:
+        _require_person(db)
+        u = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if not u:
+            raise ValueError(f"No user {uid}.")
+        if (u['edit_date'] or '') == edit_date:
+            return dict(u)
+        db.execute("UPDATE users SET edit_date=? WHERE id=?", (edit_date, uid))
+        _audit(db, 'user', summary=f"edit date for {u['initials']} ({uid}): "
+                                   f"{u['edit_date'] or '(none)'} -> {edit_date or '(none)'}",
+               detail={'user': uid, 'before': u['edit_date'] or '', 'after': edit_date})
+    _forget_actor()
+    return user_by_id(uid)
+
+def set_user_active(uid, active):
+    """Retire (or bring back) a user. The id is never reused or deleted, so
+    every log line keeps pointing at the right person."""
+    with get_db() as db:
+        me = _require_person(db)
+        u = db.execute("SELECT * FROM users WHERE id=?", (uid,)).fetchone()
+        if not u:
+            raise ValueError(f"No user {uid}.")
+        if uid == UNNAMED_AI:
+            raise ValueError("The unnamed agent cannot be retired; give it an edit date instead.")
+        if uid == me['id'] and not active:
+            raise ValueError("You cannot retire yourself.")
+        if active and not u['active']:
+            if db.execute("SELECT 1 FROM users WHERE active=1 AND initials=?", (u['initials'],)).fetchone():
+                raise ValueError(f"{u['initials']} is in use by another user now.")
+            used = {r['slot'] for r in db.execute("SELECT slot FROM users WHERE active=1 AND role=?",
+                                                  (u['role'],))}
+            if u['slot'] in used:
+                free = [s for s in USER_SLOTS[u['role']] if s not in used]
+                if not free:
+                    raise ValueError("Every slot for that role is taken; retire someone first.")
+                db.execute("UPDATE users SET slot=? WHERE id=?", (free[0], uid))
+        db.execute("UPDATE users SET active=? WHERE id=?", (1 if active else 0, uid))
+        _audit(db, 'user', summary=f"{'reinstated' if active else 'retired'} {u['initials']} "
+                                   f"{u['name']} ({uid})", detail={'user': uid})
+    _forget_actor()
+    return user_by_id(uid)
+
+def _agent_floor(db):
+    """v190: the strictest edit date of any active agent, and whose it is.
+    An agent names itself (GRID_AGENT), so a date that held only one name
+    would be escaped by dropping or changing the name. One floor holds them all."""
+    r = db.execute("SELECT initials, edit_date FROM users WHERE role='ai' AND active=1 "
+                   "AND edit_date != '' ORDER BY edit_date DESC LIMIT 1").fetchone()
+    return (r['edit_date'], r['initials']) if r else ('', '')
+
+def effective_lock(db=None):
+    """The date this actor cannot write on or before: the later of the books'
+    lock date and the actor's edit date (for an agent, the strictest edit date
+    of ANY agent, v190). (date, words for a refusal)."""
+    if db is None:
+        with get_db() as db2:
+            return effective_lock(db2)
+    lock = _meta_on(db, 'lock_date') or ''
+    a = current_actor(db)
+    if a['role'] == ROLE_AI:
+        ed, owner = _agent_floor(db)
+        if ed and ed > lock:
+            return ed, (f"{a['initials']}'s edit date ({ed})" if owner == a['initials']
+                        else f"agents' edit date ({ed}, set on {owner}; it holds every agent)")
+        return lock, f"lock date ({lock})"
+    ed = a.get('edit_date') or ''
+    if ed and ed > lock:
+        return ed, f"{a['initials']}'s edit date ({ed})"
+    return lock, f"lock date ({lock})"
+
+def get_audit(limit=200, txn_id=None, initials=None, since=None, action=None):
+    """The log, newest first. Filters: one transaction, one user (initials),
+    on/after a date, one action."""
+    sql, params = "SELECT * FROM audit WHERE 1=1", []
+    if txn_id is not None:
+        sql += " AND txn_id=?"; params.append(int(txn_id))
+    if initials:
+        sql += " AND initials=?"; params.append(initials.upper())
+    if since:
+        sql += " AND at >= ?"; params.append(since)
+    if action:
+        sql += " AND action=?"; params.append(action)
+    sql += " ORDER BY id DESC LIMIT ?"; params.append(int(limit))
+    with get_db() as db:
+        return [dict(r) for r in db.execute(sql, params)]
+
+def txn_authors(txn_id):
+    """Who posted and who last changed a transaction: {'posted_by', 'changed_by',
+    'changed_at', 'created_at'} as initials ('' = before the log)."""
+    with get_db() as db:
+        t = db.execute("SELECT created_by, changed_by, changed_at, created_at FROM transactions "
+                       "WHERE id=?", (txn_id,)).fetchone()
+        if not t:
+            return None
+        names = {r['id']: r['initials'] for r in db.execute("SELECT id, initials FROM users")}
+    return {'posted_by': names.get(t['created_by'], ''), 'posted_by_id': t['created_by'] or '',
+            'created_at': t['created_at'] or '',
+            'changed_by': names.get(t['changed_by'], ''), 'changed_by_id': t['changed_by'] or '',
+            'changed_at': t['changed_at'] or ''}
 
 # ─── Meta ──────────────────────────────────────────────────────────
 def get_meta(key, default=''):
@@ -1017,6 +1395,17 @@ def fiscal_anchor():
       PY = the prior fiscal year (the comparative).
     Post-YE activity is anything dated after cy_end — still valid, just after cutoff.
     """
+    try:
+        fy = int(get_meta('fiscal_year', ''))
+    except (ValueError, TypeError):
+        return None
+    return fiscal_anchor_for(fy)
+
+
+def fiscal_anchor_for(fy):
+    """The same boundaries as fiscal_anchor(), for ANY fiscal year of the book
+    (its own month and day). Pure read of fiscal_year_end; writes nothing.
+    v195: lets the write-up export read an earlier year end of a perpetual book."""
     from datetime import date, timedelta
     import calendar
     fye_md = get_meta('fiscal_year_end', '') or '12-31'
@@ -1024,10 +1413,6 @@ def fiscal_anchor():
         m, d = int(fye_md.split('-')[0]), int(fye_md.split('-')[1])
     except (ValueError, IndexError):
         m, d = 12, 31
-    try:
-        fy = int(get_meta('fiscal_year', ''))
-    except (ValueError, TypeError):
-        return None
 
     def year_end(y):
         last = calendar.monthrange(y, m)[1]  # clamp (e.g. Feb-29 on a non-leap year)
@@ -1130,13 +1515,63 @@ def ensure_fiscal_settings():
         with get_db() as db:
             db.execute("DELETE FROM meta WHERE key='fy_end_date'")
 
-def set_fiscal_settings(company_name=None, working_ye=None, ceiling_mode=None, lock_date=None):
+def period_fingerprint(after, through):
+    """A hash of every transaction dated after `after` (exclusive; '' = from the
+    start) through `through` (inclusive): its id, date, description and every
+    leg. Any post, edit or delete in that window changes it. Returns (hash, n)."""
+    import hashlib
+    h = hashlib.sha256()
+    with get_db() as db:
+        rows = db.execute(
+            "SELECT t.id, t.date, t.description, l.account_id, l.amount, l.description AS ld "
+            "FROM transactions t JOIN lines l ON l.transaction_id=t.id "
+            "WHERE t.date > ? AND t.date <= ? ORDER BY t.id, l.id",
+            (after or '', through)).fetchall()
+    ids = set()
+    for r in rows:
+        ids.add(r['id'])
+        h.update(repr(tuple(r)).encode())
+    return h.hexdigest(), len(ids)
+
+def lock_history():
+    with get_db() as db:
+        return [dict(r) for r in db.execute("SELECT * FROM lock_history ORDER BY id")]
+
+def reopened_periods():
+    """Every time the lock went BACK: when, from/to, which door, how many
+    entries the reopened window held then and now, and whether its contents
+    have CHANGED since (fingerprint). An ACCEPTED window (v175) is compared
+    with what it held when the operator accepted it instead, so a change made
+    after the acceptance is 'changed' again. Read-only."""
+    out = []
+    for r in lock_history():
+        if not r['from_date'] or (r['to_date'] and r['to_date'] >= r['from_date']):
+            continue
+        fp, n = period_fingerprint(r['to_date'], r['from_date'])
+        accepted = bool(r.get('accepted_fp'))
+        out.append({**r, 'txn_count_now': n, 'accepted': accepted,
+                    'changed': fp != (r['accepted_fp'] if accepted else r['fingerprint'])})
+    return out
+
+def set_fiscal_settings(company_name=None, working_ye=None, ceiling_mode=None, lock_date=None,
+                        reopen=False, via='', accept=''):
     """THE guarded writer for the fiscal dates — every interface goes through it.
     The whole set is validated together and NOTHING is written unless it all
     holds, so a refused save can never leave half a fiscal year behind.
 
     working_ye   the year-end being worked on, YYYY-MM-DD
     ceiling_mode 'cy' (posting stops at that year-end) or 'next' (one year on)
+    lock_date    moves FORWARD freely. Moving it BACK (or clearing it) reopens
+                 a locked period and is refused unless reopen=True — the
+                 operator's deliberate act — and every change is recorded in
+                 lock_history (see reopened_periods / check_books).
+    via          which door made the change ('cli', 'web', 'mcp'), for the record
+    accept       v175: the reason a reopened window's change was MEANT (a late
+                 AJE year). With a lock date at or past the current one, every
+                 reopened window that window covers and that shows CHANGED is
+                 accepted: its contents now are recorded with the reason, and
+                 check reads it as ok until something in it changes again.
+                 Refused with reopen, or when there is nothing to accept.
     Omitted arguments keep their current value."""
     a = fiscal_anchor()
     cur_m, cur_d = _fye_md()
@@ -1188,14 +1623,61 @@ def set_fiscal_settings(company_name=None, working_ye=None, ceiling_mode=None, l
             f"Refused: a lock date of {lock_date} closes everything up to the ceiling "
             f"({ceiling}), leaving nothing postable.")
 
+    # v168 — the lock moves forward freely and BACK only on purpose, with a
+    # record. Unlock-post-relock was silent: the ghost entry in a closed year.
+    old_lock = get_meta('lock_date', '') or ''
+    reopening = bool(old_lock) and (not lock_date or lock_date < old_lock)
+    if reopening and not reopen:
+        raise ValueError(
+            f"Refused: the books are locked through {old_lock}. "
+            f"{'Clearing the lock' if not lock_date else f'Moving it back to {lock_date}'} "
+            f"reopens a closed period. That is the operator's decision, and it is "
+            f"recorded: confirm it to go ahead (CLI: lock {lock_date or 'none'} --reopen).")
+    accept = (accept or '').strip()
+    to_accept = []
+    if accept:
+        if reopen or reopening:
+            raise ValueError("Refused: --accept closes a reopened window; it cannot also reopen one. "
+                             "Re-lock first, then accept.")
+        if not lock_date:
+            raise ValueError("Refused: --accept needs a lock date. The window is accepted when it is locked again.")
+        to_accept = [r for r in reopened_periods() if r['changed'] and r['from_date'] <= lock_date]
+        if not to_accept:
+            raise ValueError(f"Refused: nothing to accept. No reopened window ending on or before "
+                             f"{lock_date} has changed since it was reopened or last accepted.")
+
     if company_name is not None:
         set_meta('company_name', company_name)
     set_meta('fiscal_year', str(fy))
     set_meta('fiscal_year_end', '%02d-%02d' % (m, d))
     set_meta('fy_ceiling_mode', ceiling_mode)
     set_meta('lock_date', lock_date)
+    if lock_date != old_lock:
+        fp, n = ('', 0)
+        if reopening:
+            # Fingerprint what the reopened window holds NOW, so check_books
+            # can say later whether anything in it changed.
+            fp, n = period_fingerprint(lock_date, old_lock)
+        with get_db() as db:
+            db.execute("INSERT INTO lock_history(from_date, to_date, via, fingerprint, txn_count) "
+                       "VALUES(?,?,?,?,?)", (old_lock, lock_date, via or '', fp, n))
+            _audit(db, 'lock', summary=f"lock date {old_lock or '(none)'} -> {lock_date or '(none)'}"
+                                       + (' (REOPENED a closed period)' if reopening else ''),
+                   detail={'before': old_lock, 'after': lock_date, 'reopened': reopening})
+    for r in to_accept:
+        fp, n = period_fingerprint(r['to_date'], r['from_date'])
+        with get_db() as db:
+            db.execute("UPDATE lock_history SET accepted_at=datetime('now','localtime'), "
+                       "accepted_note=?, accepted_fp=?, accepted_count=? WHERE id=?",
+                       (accept, fp, n, r['id']))
+            _audit(db, 'lock-accept', summary=f"accepted the change in reopened window "
+                                              f"{r['to_date'] or 'start'}..{r['from_date']}: {accept}")
+    # v188 — locking over a pin that does not tie is WARNED, never refused.
+    pins_off = (pins_off_through(lock_date)
+                if lock_date and lock_date != old_lock and not reopening else [])
     return {'fy': fy, 'working_ye': year_end_on(fy, m, d).isoformat(),
-            'ceiling': ceiling, 'ceiling_mode': ceiling_mode, 'lock_date': lock_date}
+            'ceiling': ceiling, 'ceiling_mode': ceiling_mode, 'lock_date': lock_date,
+            'accepted': len(to_accept), 'pins_off': pins_off}
 
 # ─── Reports ──────────────────────────────────────────────────────
 def get_reports():
@@ -1259,87 +1741,550 @@ def accounts_on_any_report():
 
 
 # ─── GIFI Mapping ─────────────────────────────────────────────────
-def set_gifi(account_name, gifi_code):
-    """Set the GIFI code on a posting account. Code must exist in GIFI_CODES."""
-    if gifi_code and gifi_code not in GIFI_CODES:
-        raise ValueError(f"Invalid GIFI code '{gifi_code}'. Must be a valid CRA GIFI code.")
+def validate_gifi(gifi_code):
+    """The ONE GIFI check — every door (web, CLI, MCP) goes through it.
+
+    v170: checked against gifi.CODES, the CRA's full list (RC4088 Rev. 23,
+    766 codes). v167 checked shape only because the old lookup held 264 codes
+    and refused codes this firm files every year; all of those are on the full
+    list. A total the CRA computes (gifi.TOTALS: 2599, 8299, 9368 ...) is not
+    a place to put an account and is refused. Returns the code; '' clears."""
+    code = (gifi_code or '').strip()
+    if not code:
+        return ''
+    if not (code.isdigit() and len(code) == 4):
+        raise ValueError(
+            f"Invalid GIFI code '{gifi_code}'. A GIFI code is four digits.")
+    if code not in GIFI_CODES:
+        raise ValueError(
+            f"{code} is not on the CRA's GIFI list (RC4088). Use the exact item, "
+            f"else the most appropriate one, else the block's generic item.")
+    if code in _gifi.TOTALS:
+        raise ValueError(
+            f"{code} ({GIFI_CODES[code]}) is a total the CRA works out from the "
+            f"items under it. Code each account with the item it belongs to.")
+    return code
+
+
+def _gifi_side(code):
+    """'asset' (1000-2599), 'liability' (2600-3599: liabilities and equity), or
+    '' for retained earnings and the income statement."""
+    c = int(code)
+    return 'asset' if c < 2600 else 'liability' if c < 3600 else ''
+
+
+def _check_gifi_pair(code, code_else):
+    """v171: a second code is for an account whose balance can sit on either
+    side — due to (from) a related company (1403 / 2860), a shareholder loan
+    (2781 / 1301), a bank account in overdraft (1000 / 2600). So it is a
+    balance sheet pair, one asset and one liability; anything else is refused."""
+    if not code_else:
+        return
+    if not code:
+        raise ValueError("A second (else) code needs a main GIFI code first.")
+    sides = {_gifi_side(code), _gifi_side(code_else)}
+    if sides != {'asset', 'liability'}:
+        raise ValueError(
+            f"{code} / {code_else}: the else code is for a balance that can sit on "
+            f"either side, so the pair must be one asset code (1000-2599) and one "
+            f"liability code (2600-3599).")
+
+
+def _set_gifi_db(db, acct, code, code_else=None):
+    """Write one account's code(s) on an open connection. code_else None =
+    leave it as it is (absent means unchanged); clearing the main code clears
+    both."""
+    # v170: only a real (posting) account carries a code. A total's figure
+    # is the sum of the codes under it; coding it as well counts it twice.
+    if code and acct['account_type'] != 'posting':
+        raise ValueError(f"{acct['name']} is a total account and takes no GIFI code: "
+                         f"code the accounts that roll into it.")
+    if code_else is None:
+        code_else = (acct['gifi_code_else'] or '') if code else ''
+    _check_gifi_pair(code, code_else)
+    _set_account_fields(db, acct['id'], gifi_code=code, gifi_code_else=code_else)
+    return code, code_else
+
+
+def set_gifi(account_name, gifi_code, account_id=None, gifi_code_else=None):
+    """Set the GIFI code on an account (by name, or by account_id).
+    gifi_code_else (v171): the other half of an asset/liability pair, for a
+    balance that can sit on either side; the export files a debit balance on
+    the pair's asset code and a credit balance on its liability code. None
+    leaves it unchanged; '' removes it."""
+    code = validate_gifi(gifi_code)
+    code_else = None if gifi_code_else is None else validate_gifi(gifi_code_else)
     with get_db() as db:
-        acct = db.execute("SELECT id, account_type FROM accounts WHERE name = ?",
-                          (account_name,)).fetchone()
-        if not acct:
-            raise ValueError(f"Account not found: {account_name}")
-        db.execute("UPDATE accounts SET gifi_code = ? WHERE id = ?",
-                   (gifi_code or '', acct['id']))
+        if account_id is not None:
+            acct = db.execute("SELECT * FROM accounts WHERE id = ?",
+                              (account_id,)).fetchone()
+            if not acct:
+                raise ValueError(f"Account not found: id {account_id}")
+        else:
+            acct = db.execute("SELECT * FROM accounts WHERE name = ? "
+                              "COLLATE NOCASE", (account_name,)).fetchone()
+            if not acct:
+                raise ValueError(f"Account not found: {account_name}")
+        code, _ = _set_gifi_db(db, acct, code, code_else)
+    return code
+
+
+def load_gifi_map(rows):
+    """v171 — apply a GIFI mapping in ONE step, all or nothing: the prior-year
+    T2's codes, which take precedence over a fresh choice (the filed return is
+    the precedent; comparatives stay consistent).
+
+    rows: (account, code[, code_else]) — account is the account's name, or its
+    account_number when no name matches (a CaseWare/T2 map is keyed by number).
+    Every row is checked first; one bad row refuses the whole file, naming
+    every problem. Returns {'set', 'unchanged', 'accounts'}."""
+    problems, plan = [], []
+    with get_db() as db:
+        for i, row in enumerate(rows, 1):
+            row = [str(x or '').strip() for x in row] + ['', '']
+            ref, code, code_else = row[0], row[1], row[2]
+            if not ref and not code:
+                continue
+            acct = db.execute("SELECT * FROM accounts WHERE name = ? COLLATE NOCASE",
+                              (ref,)).fetchone()
+            if not acct and ref:
+                hits = db.execute("SELECT * FROM accounts WHERE account_number = ? "
+                                  "AND account_number != ''", (ref,)).fetchall()
+                if len(hits) > 1:
+                    problems.append(f"row {i}: account number {ref} is on "
+                                    f"{len(hits)} accounts")
+                    continue
+                acct = hits[0] if hits else None
+            if not acct:
+                problems.append(f"row {i}: no account '{ref}'")
+                continue
+            try:
+                code = validate_gifi(code)
+                code_else = validate_gifi(code_else)
+                if not code:
+                    raise ValueError("no code given")
+                if acct['account_type'] != 'posting':
+                    raise ValueError("a total account takes no code")
+                if not code_else:
+                    # A one-code map (a filed T2 shows one code per account)
+                    # keeps the account's pair: if the map's code is the pair's
+                    # other side, the two swap roles; nothing is thrown away.
+                    old, old_else = acct['gifi_code'] or '', acct['gifi_code_else'] or ''
+                    keep = old if old_else == code else old_else
+                    if keep and keep != code:
+                        try:
+                            _check_gifi_pair(code, keep)
+                            code_else = keep
+                        except ValueError:
+                            code_else = ''
+                _check_gifi_pair(code, code_else)
+            except ValueError as e:
+                problems.append(f"row {i} ({acct['name']}): {e}")
+                continue
+            plan.append((acct, code, code_else))
+        if problems:
+            raise ValueError(f"GIFI map refused, nothing was set. {len(problems)} "
+                             f"problem(s): " + '; '.join(problems))
+        changed, same = [], 0
+        for acct, code, code_else in plan:
+            if (acct['gifi_code'] or '') == code and (acct['gifi_code_else'] or '') == code_else:
+                same += 1
+                continue
+            _set_gifi_db(db, acct, code, code_else)
+            changed.append(f"{acct['name']} {(acct['gifi_code'] or '-')} -> {code}"
+                           + (f"/{code_else}" if code_else else ''))
+    return {'set': len(changed), 'unchanged': same, 'accounts': changed}
 
 
 def get_gifi_map():
     """Return all accounts with GIFI codes set."""
     with get_db() as db:
         return db.execute(
-            "SELECT name, description, gifi_code FROM accounts WHERE gifi_code != '' ORDER BY name"
+            "SELECT name, description, gifi_code, gifi_code_else FROM accounts "
+            "WHERE gifi_code != '' ORDER BY name"
         ).fetchall()
+
+
+def _gifi_part(code):
+    """Where a coded account's balance goes on the T2. 'bs' = balance sheet
+    proper, valued AT the year-end; 're' = retained earnings and its schedule
+    (3600-3849), and 'is' = income statement (7000 up): both valued for the
+    PERIOD, and both make up retained earnings."""
+    c = int(code)
+    if c < 3600:
+        return 'bs'
+    return 're' if c <= 3849 else 'is'
 
 
 def gifi_export(date_from=None, date_to=None):
-    """Roll up GL balances by GIFI code for T2 S100/S125 output.
+    """Roll the ledger up by GIFI code for the T2 (S100 balance sheet with its
+    retained-earnings schedule, S125 income statement).
 
-    Returns both a structured breakdown (schedule_100/schedule_125) and
-    a t2engine_input dict ready to write as gifi.json for T2Engine.
+    v170. Balance sheet items are balances AT date_to; income statement items
+    are the PERIOD date_from..date_to (default: the fiscal year ending
+    date_to; date_to defaults to the working year-end). Before v170 one date
+    range was applied to both, so a period export showed the bank's change for
+    the year, not its balance, and no retained earnings at all.
 
-    T2Engine sign convention:
-      Assets, expenses = positive (debit-normal)
-      Liabilities, equity, revenue = negative (credit-normal)
-    """
+    Retained earnings is computed, never keyed: the books have no closing
+    entry, so 3600 = every RE and income-statement balance to date_to, and the
+    schedule reconciles by arithmetic:
+        3660 start + 3680 net income + schedule items (3700 ...) = 3849 end.
+    A movement on an account coded 3600 itself (RE.OB) goes to 3740.
+
+    REFUSES (ValueError, naming every account) rather than file a short
+    return: an account with money in it and no code, or with a code that is
+    not a place to put an account. Sign: debit positive (standard GIFI sign:
+    assets and expenses positive; liabilities, equity, revenue negative)."""
+    if not date_to:
+        anchor = fiscal_anchor()
+        if not anchor:
+            raise ValueError("Give a year-end date: no working year is set.")
+        date_to = anchor['cy_end']
+    date_to = normalize_date(date_to) or date_to
+    if not date_from:
+        d = date.fromisoformat(date_to)
+        try:
+            prior = d.replace(year=d.year - 1)
+        except ValueError:                 # Feb 29
+            prior = d.replace(year=d.year - 1, day=28)
+        date_from = (prior + timedelta(days=1)).isoformat()
+    date_from = normalize_date(date_from) or date_from
+    if date_from > date_to:
+        raise ValueError(f"Period starts {date_from}, after it ends {date_to}.")
+
     with get_db() as db:
-        accounts = db.execute(
-            "SELECT id, name, description, normal_balance, gifi_code FROM accounts "
-            "WHERE gifi_code != '' AND account_type = 'posting'"
-        ).fetchall()
+        rows = db.execute("""
+            SELECT a.id, a.name, a.description, a.normal_balance, a.gifi_code,
+                   a.gifi_code_else,
+                   COALESCE(SUM(CASE WHEN t.date < ? THEN l.amount END), 0) AS before,
+                   COALESCE(SUM(CASE WHEN t.date BETWEEN ? AND ? THEN l.amount END), 0) AS period
+            FROM accounts a
+            LEFT JOIN lines l ON l.account_id = a.id
+            LEFT JOIN transactions t ON t.id = l.transaction_id
+            WHERE a.account_type = 'posting'
+            GROUP BY a.id ORDER BY a.name""", (date_from, date_from, date_to)).fetchall()
+
+    problems = []
+    susp = {a['id'] for a in suspense_accounts()}
+    for r in rows:
+        if not (r['before'] + r['period']) and not r['period']:
+            continue
+        code = (r['gifi_code'] or '').strip()
+        if r['id'] in susp:
+            # v177: suspense stops the export by being suspense, not by being
+            # uncoded — a code on it would file the unknown as a real line.
+            # What counts is what would file: the year-end balance on the
+            # balance sheet (or uncoded), the year's movement on the S125.
+            amt = r['period'] if code and _gifi_part(code) != 'bs' else r['before'] + r['period']
+            if amt:
+                problems.append(f"{r['name']} is suspense holding {amt / 100:,.2f}: clear "
+                                f"it first (a GIFI code on it does not file it)")
+            continue
+        if not code:
+            problems.append(f"{r['name']} has no GIFI code")
+        elif code not in GIFI_CODES or code in _gifi.TOTALS:
+            problems.append(f"{r['name']} carries {code}, which is not an item an "
+                            f"account can be coded to")
+    if problems:
+        raise ValueError(
+            f"GIFI export refused: {len(problems)} account(s) with a balance would "
+            f"drop off or misstate the T2. " + '; '.join(problems) + '.')
 
     results = {}
-    for acct in accounts:
-        bal_raw = get_account_balance(acct['id'], date_from=date_from, date_to=date_to)
-        # bal_raw is in cents, positive = debit, negative = credit
-        bal_dollars = bal_raw / 100
+    def put(code, cents, acct=None, nb='D'):
+        if code not in results:
+            results[code] = {'gifi': code, 'description': GIFI_CODES.get(code, ''),
+                             'amount': 0, 'amount_natural': 0, 'cents': 0,
+                             'accounts': []}
+        results[code]['cents'] += cents
+        results[code]['amount'] += cents / 100
+        results[code]['amount_natural'] += cents / 100 * (1 if nb == 'D' else -1)
+        if acct:
+            results[code]['accounts'].append(acct)
 
-        gifi = acct['gifi_code']
-        if gifi not in results:
-            results[gifi] = {
-                'gifi': gifi,
-                'description': GIFI_CODES.get(gifi, ''),
-                'amount': 0,
-                'amount_natural': 0,
-                'accounts': [],
-            }
-        # T2Engine sign: debit-normal stays positive, credit-normal stays negative
-        results[gifi]['amount'] += bal_dollars
-        # Natural sign for human-readable output
-        sign = 1 if acct['normal_balance'] == 'D' else -1
-        results[gifi]['amount_natural'] += bal_dollars * sign
-        results[gifi]['accounts'].append(acct['name'])
+    re_start = re_end = net_income = 0
+    for r in rows:
+        code = (r['gifi_code'] or '').strip()
+        if not code:
+            continue
+        part = _gifi_part(code)
+        at_end = r['before'] + r['period']
+        if part == 'bs':
+            alt = (r['gifi_code_else'] or '').strip()
+            if alt and at_end:
+                # v171: a pair files by the side the balance is on.
+                want = 'asset' if at_end > 0 else 'liability'
+                code = code if _gifi_side(code) == want else alt
+            if at_end:
+                put(code, at_end, r['name'], r['normal_balance'])
+            continue
+        re_start += r['before']
+        re_end += at_end
+        if not r['period']:
+            continue
+        if part == 'is':
+            net_income += r['period']
+            put(code, r['period'], r['name'], r['normal_balance'])
+        elif code == '3600':
+            put('3740', r['period'], r['name'], 'C')
+        else:
+            put(code, r['period'], r['name'], 'C')
+    if re_start or re_end or net_income:
+        put('3600', re_end, nb='C')
+        put('3660', re_start, nb='C')
+        put('3680', net_income, nb='C')
+        put('3849', re_end, nb='C')
 
-    # Round amounts
     for v in results.values():
         v['amount'] = round(v['amount'], 2)
         v['amount_natural'] = round(v['amount_natural'], 2)
 
-    # Split into S100 (BS) and S125 (IS)
-    s100 = [v for k, v in sorted(results.items()) if int(k) < 4000]
-    s125 = [v for k, v in sorted(results.items()) if int(k) >= 4000]
+    rounding = _gifi_whole_dollars(results, re_start, re_end)
 
-    # T2Engine input format: {gifi_code: whole_dollars, ...}
-    t2_input = {}
-    for k, v in results.items():
-        amt = round(v['amount'])
-        if amt != 0:
-            t2_input[k] = amt
+    s100 = [v for k, v in sorted(results.items()) if int(k) < 7000]
+    s125 = [v for k, v in sorted(results.items()) if int(k) >= 7000]
+
+    # Whole-dollar GIFI map: {gifi_code: whole_dollars, ...}
+    gifi_json = {k: v['filed'] for k, v in results.items() if v['filed']}
 
     return {
         'schedule_100': s100,
         'schedule_125': s125,
         'period': f'{date_from} to {date_to}',
-        't2engine_input': t2_input,
+        'date_from': date_from,
+        'date_to': date_to,
+        'gifi_json': gifi_json,
+        'rounding': rounding,
     }
+
+
+def _whole(cents):
+    """Cents to whole dollars, a half rounded UP (away from zero), as the T2 does."""
+    return (abs(cents) + 50) // 100 * (1 if cents >= 0 else -1)
+
+
+def _gifi_whole_dollars(results, re_start, re_end):
+    """The whole-dollar figures the T2 files, footing by construction.
+
+    Rule: "Retained earnings should always be correct, and then
+    you plug service charges or cash to make everything balance." So the
+    export is built DOWN from retained earnings, never up from the items:
+      3849 = 3600 = the book's closing RE, rounded once from cents (the
+                    anchor; never moves)
+      3660        = the opening RE, rounded once
+      3680        = 3849 - 3660 - the other schedule items (3700 ...)
+    Every other item rounds once, half up. Then two plugs, each a dollar or
+    two, each printed: the S125 items must net to 3680 (the difference goes
+    on SERVICE CHARGES: 8710, else 8715, else the farm 9805, else a new
+    8710 line — 9805 on an all-farm S125), and the S100 must balance (the difference goes on CASH: the
+    biggest cash line, else 1000). Sets v['filed'] (and v['rounding']) on
+    every entry; returns the plugs."""
+    for k, v in results.items():
+        v['filed'] = _whole(v['cents'])
+        v['rounding'] = 0
+    out = []
+    def plug(code, dollars, why):
+        if not dollars:
+            return
+        if code not in results:
+            results[code] = {'gifi': code, 'description': GIFI_CODES.get(code, ''),
+                             'amount': 0, 'amount_natural': 0, 'cents': 0,
+                             'accounts': [], 'filed': 0, 'rounding': 0}
+        results[code]['filed'] += dollars
+        results[code]['rounding'] += dollars
+        out.append({'gifi': code, 'dollars': dollars, 'why': why})
+
+    if '3600' in results:
+        end = _whole(re_end)
+        results['3600']['filed'] = results['3849']['filed'] = end
+        results['3660']['filed'] = _whole(re_start)
+        sched = sum(v['filed'] for k, v in results.items()
+                    if 3600 < int(k) < 3849 and k not in ('3660', '3680'))
+        results['3680']['filed'] = end - results['3660']['filed'] - sched
+        is_codes = [k for k in results if int(k) >= 7000]
+        farm = (any(9370 <= int(k) <= 9899 for k in is_codes)
+                and not any(8300 <= int(k) <= 9367 for k in is_codes))
+        sc = next((c for c in ('8710', '8715', '9805') if c in results),
+                  '9805' if farm else '8710')
+        plug(sc, results['3680']['filed'] - sum(results[k]['filed'] for k in is_codes),
+             'S125 items to net income (3680)')
+    bs = sum(v['filed'] for k, v in results.items() if int(k) <= 3600)
+    if bs:
+        cash = [k for k in results if 1000 <= int(k) <= 1007]
+        plug(max(cash, key=lambda k: abs(results[k]['cents'])) if cash else '1000',
+             -bs, 'S100 assets to liabilities + equity')
+    return out
+
+
+# ─── Intercompany (v171) ──────────────────────────────────────────
+# A due to (from) a related company is one account per company, and it must
+# agree with the matching account in THAT company's books: equal and
+# opposite. Both sets of books usually live side by side in the library, so
+# the pair is linked and checked by reading the other book — read-only, never
+# opened through get_db, never migrated, never locked.
+
+def _library_dirs():
+    """Where other books are looked for: the folder holding this book's own
+    folder (the client bucket), then the library_path in grid.json."""
+    dirs = []
+    if DB_PATH:
+        dirs.append(os.path.dirname(os.path.dirname(os.path.abspath(DB_PATH))))
+    cfg = os.environ.get('GRID_CONFIG') or os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), 'grid.json')
+    try:
+        import json as _json
+        with open(cfg) as f:
+            lib = _json.load(f).get('library_path', '')
+        if lib:
+            dirs.append(lib)
+    except (OSError, ValueError):
+        pass
+    out = []
+    for d in dirs:
+        d = os.path.realpath(d)
+        if os.path.isdir(d) and d not in out:
+            out.append(d)
+    return out
+
+
+def find_book(ref):
+    """The books.db a reference names: a path to a .db file, a folder holding
+    books.db, or a client ID matched to a library folder named '... (<ID>)'.
+    Raises ValueError naming what was searched."""
+    ref = (ref or '').strip()
+    if not ref:
+        raise ValueError("No book named.")
+    p = os.path.expanduser(ref)
+    if os.path.isfile(p):
+        return os.path.realpath(p)
+    if os.path.isfile(os.path.join(p, 'books.db')):
+        return os.path.realpath(os.path.join(p, 'books.db'))
+    hits = set()
+    tag = f'({ref.lower()})'
+    for d in _library_dirs():
+        for name in os.listdir(d):
+            db = os.path.join(d, name, 'books.db')
+            if tag in name.lower() and os.path.isfile(db):
+                hits.add(os.path.realpath(db))
+    if len(hits) == 1:
+        return hits.pop()
+    where = ', '.join(_library_dirs()) or '(no library set)'
+    if hits:
+        raise ValueError(f"'{ref}' matches {len(hits)} books: " + ', '.join(sorted(hits)))
+    raise ValueError(f"No books found for '{ref}': not a file or folder, and no folder "
+                     f"named '... ({ref})' with a books.db in {where}.")
+
+
+def _read_other_book(path, account_name, as_of=None):
+    """Company name, the account row and its lines, from ANOTHER book, read-only."""
+    con = sqlite3.connect(f'file:{path}?mode=ro', uri=True)
+    con.row_factory = sqlite3.Row
+    try:
+        meta = con.execute("SELECT value FROM meta WHERE key='company_name'").fetchone()
+        acct = con.execute("SELECT id, name, description, account_type FROM accounts "
+                           "WHERE name=? COLLATE NOCASE", (account_name,)).fetchone()
+        lines = []
+        if acct:
+            sql = ("SELECT t.date, t.reference, t.description, l.amount FROM lines l "
+                   "JOIN transactions t ON t.id = l.transaction_id WHERE l.account_id=?")
+            args = [acct['id']]
+            if as_of:
+                sql += " AND t.date <= ?"; args.append(as_of)
+            lines = [dict(r) for r in con.execute(sql + " ORDER BY t.date, t.id", args)]
+        return (meta['value'] if meta else ''), acct, lines
+    finally:
+        con.close()
+
+
+def link_interco(account_name, book_ref, their_account):
+    """Pair a due to (from) account with the matching account in the related
+    company's books. Checked now: the book must open and the account must be a
+    posting account there. Store the ID when you have one; it survives the
+    folder being renamed."""
+    acct = get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: {account_name}")
+    if acct['account_type'] != 'posting':
+        raise ValueError(f"{acct['name']} is a total account; link the posting account.")
+    path = find_book(book_ref)
+    if DB_PATH and os.path.realpath(path) == os.path.realpath(DB_PATH):
+        raise ValueError("That is this company's own books: a related company is a "
+                         "different set of books.")
+    company, theirs, _ = _read_other_book(path, their_account)
+    if not theirs:
+        raise ValueError(f"No account '{their_account}' in {company or path}.")
+    if theirs['account_type'] != 'posting':
+        raise ValueError(f"{theirs['name']} in {company or path} is a total account.")
+    with get_db() as db:
+        _set_account_fields(db, acct['id'], interco_book=book_ref.strip(),
+                            interco_account=theirs['name'])
+    return {'account': acct['name'], 'book': book_ref.strip(), 'path': path,
+            'company': company, 'their_account': theirs['name']}
+
+
+def unlink_interco(account_name):
+    acct = get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: {account_name}")
+    with get_db() as db:
+        _set_account_fields(db, acct['id'], interco_book='', interco_account='')
+
+
+def interco_reconcile(account_name=None, as_of=None, window_days=7):
+    """Reconcile every linked intercompany pair (or one): the two balances must
+    be equal and opposite. Each entry is matched to one on the other side for
+    the opposite amount within window_days; what is left is listed as the
+    reconciling items (a transfer in transit, or a posting one side is missing).
+    Returns one dict per pair; a book that cannot be read is reported, not raised."""
+    as_of = normalize_date(as_of) if as_of else None
+    with get_db() as db:
+        sql = "SELECT * FROM accounts WHERE COALESCE(interco_book,'') != ''"
+        args = []
+        if account_name:
+            sql += " AND name = ? COLLATE NOCASE"; args.append(account_name)
+        pairs = db.execute(sql + " ORDER BY name", args).fetchall()
+    if account_name and not pairs:
+        raise ValueError(f"{account_name} is not linked to a related company "
+                         f"(interco link <account> <book> <their account>).")
+    out = []
+    for a in pairs:
+        r = {'account': a['name'], 'description': a['description'] or '',
+             'book': a['interco_book'], 'their_account': a['interco_account'],
+             'as_of': as_of or '(all dates)', 'company': '', 'error': ''}
+        try:
+            path = find_book(a['interco_book'])
+            company, theirs, their_lines = _read_other_book(path, a['interco_account'], as_of)
+            if not theirs:
+                raise ValueError(f"no account '{a['interco_account']}' there any more")
+        except (ValueError, sqlite3.Error) as e:
+            r.update(error=str(e), agrees=False)
+            out.append(r)
+            continue
+        with get_db() as db:
+            sql = ("SELECT t.date, t.reference, t.description, l.amount FROM lines l "
+                   "JOIN transactions t ON t.id = l.transaction_id WHERE l.account_id=?")
+            args = [a['id']]
+            if as_of:
+                sql += " AND t.date <= ?"; args.append(as_of)
+            our_lines = [dict(x) for x in db.execute(sql + " ORDER BY t.date, t.id", args)]
+        ours_open, theirs_open = list(our_lines), list(their_lines)
+        for o in list(ours_open):
+            od = date.fromisoformat(o['date'])
+            cands = [t for t in theirs_open if t['amount'] == -o['amount']
+                     and abs((date.fromisoformat(t['date']) - od).days) <= window_days]
+            if cands:
+                best = min(cands, key=lambda t: abs((date.fromisoformat(t['date']) - od).days))
+                theirs_open.remove(best)
+                ours_open.remove(o)
+        ours_bal = sum(x['amount'] for x in our_lines)
+        theirs_bal = sum(x['amount'] for x in their_lines)
+        r.update(company=company, path=path,
+                 our_balance=ours_bal, their_balance=theirs_bal,
+                 difference=ours_bal + theirs_bal, agrees=(ours_bal + theirs_bal == 0),
+                 unmatched_ours=ours_open, unmatched_theirs=theirs_open)
+        out.append(r)
+    return out
 
 
 # ─── Report Items ─────────────────────────────────────────────────
@@ -1486,13 +2431,12 @@ def clear_report_items(report_id):
     with get_db() as db:
         db.execute("DELETE FROM report_items WHERE report_id=?", (report_id,))
 
-def update_account(account_id, description=None, account_number=None):
-    """Update account description and/or account number."""
+def update_account(account_id, description=None, account_number=None, normal_balance=None):
+    """Change an account's description, number and/or normal balance (None =
+    leave it). Logged field by field (v197); returns the fields changed."""
     with get_db() as db:
-        if description is not None:
-            db.execute("UPDATE accounts SET description=? WHERE id=?", (description, account_id))
-        if account_number is not None:
-            db.execute("UPDATE accounts SET account_number=? WHERE id=?", (account_number, account_id))
+        return _set_account_fields(db, account_id, description=description,
+                                   account_number=account_number, normal_balance=normal_balance)
 
 def find_report_for_account(account_id):
     """Find which report contains this account (returns first match)."""
@@ -1518,11 +2462,900 @@ def get_report_accounts(report_id):
         """, (report_id,)).fetchall()
 
 def find_report_by_name(name):
-    """Find a report by name (case-insensitive partial match)."""
+    """Find a report by name: the EXACT name first (case-insensitive), and a
+    partial match only when no report carries that exact name.
+
+    Exact match takes precedence over partial match, so if a book has both
+    FS-IS and IS, searching for 'IS' always returns IS rather than FS-IS."""
     with get_db() as db:
-        row = db.execute("SELECT * FROM reports WHERE name LIKE ? COLLATE NOCASE ORDER BY id LIMIT 1",
-            (f'%{name}%',)).fetchone()
+        row = db.execute("SELECT * FROM reports WHERE name = ? COLLATE NOCASE "
+                         "ORDER BY id LIMIT 1", (name,)).fetchone()
+        if not row:
+            row = db.execute("SELECT * FROM reports WHERE name LIKE ? COLLATE NOCASE "
+                             "ORDER BY id LIMIT 1", (f'%{name}%',)).fetchone()
         return dict(row) if row else None
+
+# ─── Placing an account on a statement (v168: ONE door, CLI + MCP) ──
+def _plan_placement(db, report_name, account_name, after_account='', total_to='',
+                    indent=None):
+    """Work out where an account line goes, refusing anything that would leave
+    it on the report rolling into nothing. Reads only; returns the plan.
+
+    - after_account given: the line sits directly below that neighbour and,
+      unless total_to says otherwise, rolls into the SAME total the neighbour
+      does (and takes its indent). Before v168 the MCP door left total_to_1
+      blank here, so the line showed on the statement and added into nothing.
+    - total_to only: the line goes after the last line already rolling into
+      that total. A total with nothing in it yet takes it directly above itself,
+      over any rule or blank line there.
+    - neither: refused — an account line must say where it rolls.
+
+    after_account can be `line:<id>` (see report_lines), for a heading. A TOTAL
+    account goes on as a total line, on one report only, and takes no GIFI code."""
+    rpt = db.execute("SELECT * FROM reports WHERE name=? COLLATE NOCASE",
+                     ((report_name or '').strip(),)).fetchone()
+    if not rpt:
+        names = ', '.join(r['name'] for r in db.execute("SELECT name FROM reports ORDER BY id"))
+        raise ValueError(f"Report not found: '{report_name}'. Reports: {names}")
+    acct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                      ((account_name or '').strip(),)).fetchone()
+    if not acct:
+        raise ValueError(f"Account not found: '{account_name}'")
+    items = db.execute(
+        "SELECT ri.*, a.name AS acct_name FROM report_items ri "
+        "LEFT JOIN accounts a ON ri.account_id=a.id "
+        "WHERE ri.report_id=? ORDER BY ri.position", (rpt['id'],)).fetchall()
+    if any(it['account_id'] == acct['id'] for it in items):
+        raise ValueError(f"{acct['name']} is already on {rpt['name']}.")
+    is_total = acct['account_type'] == 'total'
+    if is_total:
+        other = db.execute("SELECT r.name FROM report_items ri JOIN reports r ON r.id=ri.report_id "
+                           "WHERE ri.account_id=?", (acct['id'],)).fetchone()
+        if other:
+            raise ValueError(f"{acct['name']} is already on {other['name']}. A total goes on "
+                             f"one report; a second line would count it twice.")
+    total_to = (total_to or '').strip().upper()
+    after_account = (after_account or '').strip()
+    if total_to:
+        tt = db.execute("SELECT id, name, account_type FROM accounts WHERE name=? COLLATE NOCASE",
+                        (total_to,)).fetchone()
+        if not tt:
+            raise ValueError(f"Total account not found: '{total_to}'")
+        if tt['account_type'] != 'total':
+            raise ValueError(f"{tt['name']} is a {tt['account_type']} account — "
+                             f"a line can only roll into a total account.")
+        if not db.execute("SELECT 1 FROM report_items WHERE account_id=?", (tt['id'],)).fetchone():
+            raise ValueError(f"{tt['name']} is on no report, so nothing would add it up. "
+                             f"Put it on a report first.")
+        total_to = tt['name']
+    position = None
+    if after_account:
+        if after_account.lower().startswith('line:'):
+            nb = _resolve_line(db, rpt, after_account)
+            nb = next(it for it in items if it['id'] == nb['id'])
+        else:
+            nb = next((it for it in items
+                       if (it['acct_name'] or '').upper() == after_account.upper()), None)
+        if not nb:
+            raise ValueError(f"'{after_account}' is not on report {rpt['name']} — "
+                             f"nothing to place it after.")
+        position = nb['position'] + 5
+        if not total_to:
+            total_to = nb['total_to_1'] or ''
+            if not total_to:
+                raise ValueError(
+                    f"{nb['acct_name'] or 'That line'} rolls into no total on {rpt['name']}, so "
+                    f"{acct['name']} would inherit nothing. Name the total it rolls into.")
+        if indent is None and nb['acct_name'] and not is_total:
+            indent = nb['indent']
+    elif total_to:
+        last = [it['position'] for it in items if it['total_to_1'] == total_to]
+        at = next((i for i, it in enumerate(items) if it['acct_name'] == total_to), None)
+        if last:
+            position = max(last) + 5
+        elif at is not None:
+            while at > 0 and not items[at - 1]['acct_name'] and not items[at - 1]['description']:
+                at -= 1
+            position = items[at]['position'] - 5
+    else:
+        raise ValueError(
+            f"Say where {acct['name']} goes on {rpt['name']}: after a neighbouring "
+            f"account (it rolls into the same total) or into a named total account. "
+            f"A line that rolls into nothing drops off the statement totals.")
+    # v170: a new line takes the GIFI code of its group only when EVERY account
+    # already rolling into that total carries the SAME one — a customer list
+    # (all 1060) passes on its code; a mixed expense list passes on nothing,
+    # because the code of the line above (Rent) is a guess for the new one.
+    codes = {((r['gifi_code'] or ''), (r['gifi_code_else'] or '')) for r in db.execute(
+        "SELECT a.gifi_code, a.gifi_code_else FROM report_items ri "
+        "JOIN accounts a ON a.id = ri.account_id "
+        "WHERE ri.report_id=? AND ri.item_type='account' AND a.account_type='posting' "
+        "AND ri.total_to_1=? AND a.id != ?", (rpt['id'], total_to, acct['id']))}
+    group_gifi, group_else = codes.pop() if len(codes) == 1 and not is_total else ('', '')
+    return {'report_id': rpt['id'], 'report': rpt['name'], 'account_id': acct['id'],
+            'account': acct['name'], 'position': position, 'total_to': total_to,
+            'indent': (3 if is_total else 2) if indent is None else int(indent),
+            'gifi': group_gifi, 'gifi_else': group_else if group_gifi else '',
+            'item_type': 'total' if is_total else 'account'}
+
+def _apply_placement(db, plan, description=''):
+    position = plan['position']
+    if position is None:
+        row = db.execute("SELECT MAX(position) AS mx FROM report_items WHERE report_id=?",
+                         (plan['report_id'],)).fetchone()
+        position = (row['mx'] or 0) + 10
+    cur = db.execute(
+        "INSERT INTO report_items(report_id, position, item_type, description, account_id, "
+        "indent, total_to_1) VALUES(?,?,?,?,?,?,?)",
+        (plan['report_id'], position, plan.get('item_type', 'account'), description or '',
+         plan['account_id'], plan['indent'], plan['total_to']))
+    _resequence(db, plan['report_id'])
+    if plan.get('gifi') and not db.execute(
+            "SELECT 1 FROM accounts WHERE id=? AND COALESCE(gifi_code,'')!=''",
+            (plan['account_id'],)).fetchone():
+        _set_account_fields(db, plan['account_id'], gifi_code=plan['gifi'],
+                            gifi_code_else=plan.get('gifi_else', ''))
+    return cur.lastrowid
+
+def _chain_cycle(db):
+    """A total that ends up rolling into itself, by name, or ''."""
+    feeds = {}
+    for r in db.execute("SELECT a.name, ri.total_to_1, ri.total_to_2, ri.total_to_3, ri.total_to_4, "
+                        "ri.total_to_5, ri.total_to_6 FROM report_items ri JOIN accounts a "
+                        "ON a.id=ri.account_id"):
+        feeds.setdefault(r[0].upper(), set()).update(str(t).upper() for t in tuple(r)[1:] if t)
+    for start in feeds:
+        seen, todo = set(), list(feeds[start])
+        while todo:
+            t = todo.pop()
+            if t == start:
+                return start
+            if t not in seen:
+                seen.add(t)
+                todo.extend(feeds.get(t, ()))
+    return ''
+
+def _total_lines():
+    """Every total line's all-time figure, by account name."""
+    out = {}
+    with get_db() as db:
+        ids = [r['id'] for r in db.execute("SELECT id FROM reports")]
+    for rid in ids:
+        for item, bal in compute_report_column(rid):
+            if item.get('item_type') == 'total' and item.get('acct_name'):
+                out[item['acct_name']] = bal
+    return out
+
+def _layout_guard(what, change):
+    """One layout change, guarded: change(db) runs in a transaction (raising
+    leaves nothing changed), then the report check runs. A NEW error puts every
+    report line and account back exactly, and refuses. No posting is touched.
+
+    Adds to change's result: validate (new report-check items; empty = clean) and
+    totals_moved ([{account, was, now}], the total lines whose figure changed)."""
+    before = {i['message'] for i in validate_report_chain()}
+    totals_before = _total_lines()
+    with get_db() as db:
+        lines_before = [dict(r) for r in db.execute("SELECT * FROM report_items")]
+        accts_before = [dict(r) for r in db.execute("SELECT * FROM accounts")]
+        reports_before = [dict(r) for r in db.execute("SELECT * FROM reports")]
+        meta_before = [dict(r) for r in db.execute("SELECT * FROM meta WHERE key LIKE 'columns_%'")]
+        result = change(db)
+        name = _chain_cycle(db)
+        if name:
+            raise ValueError(f"{what} refused, nothing changed: {name} would roll into itself.")
+    try:
+        issues = validate_report_chain()
+        totals_after = _total_lines()
+        new_errors = [i['message'] for i in issues
+                      if i['level'] == 'error' and i['message'] not in before]
+    except Exception as e:
+        new_errors = [f"the report check could not run ({e})"]
+    if new_errors:
+        with get_db() as db:
+            db.execute("DELETE FROM report_items")
+            have = {r['id'] for r in db.execute("SELECT id FROM accounts")}
+            have_r = {r['id'] for r in db.execute("SELECT id FROM reports")}
+            for table, rows in (('accounts', [a for a in accts_before if a['id'] not in have]),
+                                ('reports', [r for r in reports_before if r['id'] not in have_r]),
+                                ('report_items', lines_before)):
+                for row in rows:
+                    db.execute(f"INSERT INTO {table}({','.join(row)}) VALUES"
+                               f"({','.join('?' * len(row))})", tuple(row.values()))
+            for m in meta_before:
+                db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES(?,?)",
+                           (m['key'], m['value']))
+        raise ValueError(f"{what} refused, nothing changed: it would leave: "
+                         + '; '.join(new_errors))
+    # v196: a door that wants an audit row hands it back as '_audit'; it is
+    # written only once the change has stood the report check (the log is
+    # append-only, so a row for a change that was put back could never go).
+    audit = result.pop('_audit', None)
+    if audit:
+        with get_db() as db:
+            _audit(db, audit['action'], summary=audit['summary'], detail=audit.get('detail'))
+    result['validate'] = [i for i in issues if i['message'] not in before]
+    result['totals_moved'] = [{'account': k, 'was': v, 'now': totals_after[k]}
+                              for k, v in totals_before.items()
+                              if k in totals_after and totals_after[k] != v]
+    return result
+
+def place_account(report_name, account_name, after_account='', total_to='',
+                  indent=None, description=''):
+    """Put an existing account on a report. The one placement door — CLI
+    `placeaccount`, MCP `add_to_report` and `add_account` all come here."""
+    def change(db):
+        plan = _plan_placement(db, report_name, account_name, after_account,
+                               total_to, indent)
+        item_id = _apply_placement(db, plan, description)
+        return {'item_id': item_id, 'report': plan['report'], 'account': plan['account'],
+                'total_to': plan['total_to'], 'indent': plan['indent'], 'account_id': plan['account_id']}
+    result = _layout_guard('Placement', change)
+    result['gifi_code'] = db_gifi(result.pop('account_id'))
+    return result
+
+def _line_place(db, report_id, item):
+    """Where a line sits, in words: the total it rolls into and the line above."""
+    above = db.execute(
+        "SELECT ri.description, a.name AS acct_name, a.description AS acct_desc "
+        "FROM report_items ri LEFT JOIN accounts a ON ri.account_id=a.id "
+        "WHERE ri.report_id=? AND ri.position < ? AND (a.name IS NOT NULL "
+        "OR COALESCE(ri.description,'') != '') ORDER BY ri.position DESC LIMIT 1",
+        (report_id, item['position'])).fetchone()
+    return {'total_to': item['total_to_1'] or '',
+            'after': (above['acct_name'] or above['description'] or '') if above else '',
+            'indent': item['indent']}
+
+def move_account_line(report_name, account_name, after_account='', total_to=''):
+    """v172: move an account's EXISTING line on a report to sit directly after
+    another account, rolling into that neighbour's total (and indent) — the
+    placement rule of placeaccount --after, for a line already there. v194:
+    total_to names the total instead, which may have nothing in it yet; with no
+    after_account the line goes where placement would put it.
+
+    Layout only: no posting changes, so every balance, the trial balance and
+    the lock fingerprint stay as they were; only the total the line rolls into
+    changes. Refused, with nothing changed, when either account is not on the
+    report, the line is a total (what rolls into it would be left behind), it
+    rolls into a second total (no way to know where that goes now), or the
+    report check finds a NEW problem afterwards (the old line is put back)."""
+    account_name = (account_name or '').strip()
+    after_account = (after_account or '').strip()
+    total_to = (total_to or '').strip()
+    if not after_account and not total_to:
+        raise ValueError("Say which account the line goes after, or the total it rolls into.")
+    if account_name.upper() == after_account.upper():
+        raise ValueError("An account cannot go after itself.")
+    tt = ['total_to_2', 'total_to_3', 'total_to_4', 'total_to_5', 'total_to_6']
+    def change(db):
+        rpt = _report_named(db, report_name)
+        acct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                          (account_name,)).fetchone()
+        if not acct:
+            raise ValueError(f"Account not found: '{account_name}'")
+        if acct['account_type'] != 'posting':
+            raise ValueError(f"{acct['name']} is a total: the lines rolling into it would "
+                             f"stay where they are. Move a total on the browser report screen.")
+        old = db.execute("SELECT * FROM report_items WHERE report_id=? AND account_id=?",
+                         (rpt['id'], acct['id'])).fetchall()
+        if not old:
+            raise ValueError(f"{acct['name']} is not on {rpt['name']} — nothing to move. "
+                             f"Use placeaccount to put it there.")
+        if len(old) > 1:
+            raise ValueError(f"{acct['name']} is on {rpt['name']} {len(old)} times — "
+                             f"move it on the browser report screen.")
+        old = old[0]
+        extra = [old[f] for f in tt if old[f]]
+        if extra:
+            raise ValueError(f"{acct['name']} also rolls into {', '.join(extra)}; a move "
+                             f"cannot tell where that goes now. Move it on the browser "
+                             f"report screen.")
+        check_trx_pinned(old['id'])
+        was = _line_place(db, rpt['id'], old)
+        db.execute("DELETE FROM report_items WHERE id=?", (old['id'],))
+        plan = _plan_placement(db, rpt['name'], acct['name'], after_account, total_to)
+        plan['gifi'] = ''               # a move never codes an account
+        item_id = _apply_placement(db, plan, old['description'] or '')
+        db.execute("UPDATE report_items SET sep_style=? WHERE id=?",
+                   (old['sep_style'], item_id))
+        now = _line_place(db, rpt['id'], db.execute(
+            "SELECT * FROM report_items WHERE id=?", (item_id,)).fetchone())
+        return {'account': acct['name'], 'report': rpt['name'], 'item_id': item_id,
+                'was': was, 'now': now}
+    return _layout_guard('Move', change)
+
+# ─── A statement's other lines (v194): headings, rules, totals ──────
+# Layout only, through the same guard as a move: no posting changes, and a new
+# report-check error puts everything back.
+CHAIN_TOTALS = ('RE', 'NI', 'NETINC', 'TA', 'TL', 'TLE')   # the report check stands on these
+
+def _report_named(db, report_name):
+    rpt = db.execute("SELECT * FROM reports WHERE name=? COLLATE NOCASE",
+                     ((report_name or '').strip(),)).fetchone()
+    if not rpt:
+        names = ', '.join(r['name'] for r in db.execute("SELECT name FROM reports ORDER BY id"))
+        raise ValueError(f"Report not found: '{report_name}'. Reports: {names}")
+    return rpt
+
+def _resolve_line(db, rpt, ref):
+    """One line on this report, from `line:<id>`, a bare id, or an account name."""
+    ref = str(ref or '').strip()
+    bare = ref[5:].strip() if ref.lower().startswith('line:') else ref
+    sql = ("SELECT ri.*, a.name AS acct_name, a.description AS acct_desc FROM report_items ri "
+           "LEFT JOIN accounts a ON a.id=ri.account_id WHERE ri.report_id=? ")
+    rows = []
+    if ref.lower().startswith('line:') or bare.isdigit():
+        rows = db.execute(sql + "AND ri.id=?", (rpt['id'], bare)).fetchall()
+    if not rows and not ref.lower().startswith('line:'):
+        rows = db.execute(sql + "AND a.name=? COLLATE NOCASE", (rpt['id'], bare)).fetchall()
+    if not rows:
+        raise ValueError(f"No line '{ref}' on {rpt['name']}. `reportlines {rpt['name']}` lists them.")
+    if len(rows) > 1:
+        raise ValueError(f"{bare} is on {rpt['name']} {len(rows)} times. Name the line by its id: "
+                         f"`reportlines {rpt['name']}`.")
+    return rows[0]
+
+def _line_kind(item):
+    if item['acct_name']:
+        return 'total' if item['item_type'] == 'total' else 'account'
+    if item['description']:
+        return 'heading'
+    if item['sep_style'] in ('single', 'double'):
+        return 'rule'
+    return 'blank'
+
+def report_lines(report_name):
+    """Every line on a report, in order, with the id the line doors take."""
+    with get_db() as db:
+        rpt = _report_named(db, report_name)
+        rows = db.execute(
+            "SELECT ri.*, a.name AS acct_name, a.description AS acct_desc FROM report_items ri "
+            "LEFT JOIN accounts a ON a.id=ri.account_id WHERE ri.report_id=? ORDER BY ri.position",
+            (rpt['id'],)).fetchall()
+    return {'report': rpt['name'], 'lines': [
+        {'id': r['id'], 'kind': _line_kind(r), 'account': r['acct_name'] or '',
+         'line_text': r['description'] or '', 'account_text': r['acct_desc'] or '',
+         'style': r['sep_style'] or '', 'indent': r['indent'] or 0,
+         'rolls_into': [r[f'total_to_{n}'] for n in range(1, 7) if r[f'total_to_{n}']]}
+        for r in rows]}
+
+def add_report_line(report_name, after, text='', rule=''):
+    """Add a heading (text), a rule (single/double), or a blank line (neither)
+    directly after a line on a report."""
+    text, rule = (text or '').strip(), (rule or '').strip().lower()
+    if text and rule:
+        raise ValueError("A line is a heading or a rule, not both.")
+    if rule and rule not in ('single', 'double'):
+        raise ValueError(f"A rule is single or double, not '{rule}'.")
+    def change(db):
+        rpt = _report_named(db, report_name)
+        nb = _resolve_line(db, rpt, after)
+        check_trx_pinned(nb['id'])
+        cur = db.execute(
+            "INSERT INTO report_items(report_id, position, item_type, description, indent, sep_style) "
+            "VALUES(?,?,?,?,0,?)", (rpt['id'], nb['position'] + 5,
+                                    'separator' if rule else 'label', text, rule))
+        _resequence(db, rpt['id'])
+        return {'report': rpt['name'], 'item_id': cur.lastrowid,
+                'kind': 'rule' if rule else 'heading' if text else 'blank'}
+    return _layout_guard('Adding the line', change)
+
+def remove_report_line(report_name, line_id):
+    """Remove a heading, rule or blank line, by id. Account lines and totals
+    have their own doors, which look after what rolls through them."""
+    def change(db):
+        rpt = _report_named(db, report_name)
+        item = _resolve_line(db, rpt, f'line:{line_id}')
+        kind = _line_kind(item)
+        if kind == 'account':
+            raise ValueError(f"{item['acct_name']} is an account line. Its door is delaccount, "
+                             f"or moveaccount to put it elsewhere.")
+        if kind == 'total':
+            raise ValueError(f"{item['acct_name']} is a total. Its door is deltotal, which "
+                             f"says where its lines roll instead.")
+        check_trx_pinned(item['id'])
+        db.execute("DELETE FROM report_items WHERE id=?", (item['id'],))
+        _resequence(db, rpt['id'])
+        return {'report': rpt['name'], 'kind': kind, 'text': item['description'] or ''}
+    return _layout_guard('Removing the line', change)
+
+def edit_report_line(report_name, line, text):
+    """Set a line's own text on a report. Blank clears it, and the line then reads
+    the account's description. Headings can be reworded, not blanked."""
+    text = (text or '').strip()
+    def change(db):
+        rpt = _report_named(db, report_name)
+        item = _resolve_line(db, rpt, line)
+        kind = _line_kind(item)
+        if kind in ('rule', 'blank'):
+            raise ValueError(f"That line is a {kind}; it has no text to edit.")
+        if kind == 'heading' and not text:
+            raise ValueError("A heading with no text is a blank line. Use delline to remove it.")
+        check_trx_pinned(item['id'])
+        db.execute("UPDATE report_items SET description=? WHERE id=?", (text, item['id']))
+        return {'report': rpt['name'], 'kind': kind, 'account': item['acct_name'] or '',
+                'was': item['description'] or '', 'now': text,
+                'account_text': item['acct_desc'] or ''}
+    return _layout_guard('Editing the line', change)
+
+def remove_total(report_name, total, into='', unlink=False):
+    """Take a total off a report; whatever rolled into it rolls into `into`
+    instead, on every report. An account record left on no report goes too.
+
+    v196 unlink=True: the lines rolling into it simply stop (that one link comes
+    off each, every other link it has stays), then the total goes. Its own
+    figure stops reaching whatever it rolled into.
+
+    Refused, nothing changed: not a total on this report; on another report too;
+    one the report check stands on, or a system or computed line; it carries
+    transaction lines; (into) it rolls into a second total, lines roll into it
+    and no `into` is named, `into` is not a total on a report, a line already
+    rolls into `into`; (unlink) a line would be left rolling into nothing; the
+    chain would loop; or a NEW report-check error results."""
+    into = (into or '').strip()
+    if into and unlink:
+        raise ValueError("Either --into <TOTAL> (the lines roll there instead) or --unlink "
+                         "(they stop rolling into it), not both.")
+    slots = [f'total_to_{n}' for n in range(1, 7)]
+    def change(db):
+        rpt = _report_named(db, report_name)
+        acct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                          ((total or '').strip(),)).fetchone()
+        if not acct:
+            raise ValueError(f"Account not found: '{total}'")
+        name = acct['name']
+        if acct['account_type'] != 'total':
+            raise ValueError(f"{name} is not a total. Its door is delaccount.")
+        lines = db.execute("SELECT ri.*, r.name AS report FROM report_items ri JOIN reports r "
+                           "ON r.id=ri.report_id WHERE ri.account_id=?", (acct['id'],)).fetchall()
+        here = [l for l in lines if l['report_id'] == rpt['id']]
+        if not here:
+            raise ValueError(f"{name} is not on {rpt['name']}.")
+        if len(lines) > 1:
+            raise ValueError(f"{name} is on {', '.join(sorted({l['report'] for l in lines}))}, "
+                             f"{len(lines)} lines. Removing it here would leave the rest behind.")
+        item = here[0]
+        if (name.upper() in CHAIN_TOTALS or name.upper().startswith('RE.') or acct['system']
+                or (acct['computed'] or '')):
+            raise ValueError(f"{name} is a system total; the statements stand on it.")
+        if db.execute("SELECT COUNT(*) FROM lines WHERE account_id=?", (acct['id'],)).fetchone()[0]:
+            raise ValueError(f"{name} carries transaction lines; recode them first.")
+        check_trx_pinned(item['id'])
+        out = [item[f] for f in slots if item[f]]
+        if len(out) > 1 and not unlink:
+            raise ValueError(f"{name} rolls into {', '.join(out)}. Removing it cannot tell "
+                             f"where each of those goes.")
+        feeders = db.execute(
+            "SELECT ri.*, a.name AS acct_name, r.name AS report FROM report_items ri "
+            "LEFT JOIN accounts a ON a.id=ri.account_id JOIN reports r ON r.id=ri.report_id "
+            "WHERE " + ' OR '.join(f"ri.{f}=? COLLATE NOCASE" for f in slots),
+            (name,) * 6).fetchall()
+        if unlink:
+            stranded = [f"{f['acct_name'] or 'line ' + str(f['id'])} on {f['report']}"
+                        for f in feeders
+                        if not [t for t in _slots(f) if t.upper() != name.upper()]]
+            if stranded:
+                raise ValueError(
+                    f"{name} is the only total {len(stranded)} line(s) roll into: "
+                    f"{', '.join(stranded[:12])}{' ...' if len(stranded) > 12 else ''}. "
+                    f"Unlinked, they would roll into nothing and drop out of the statement. "
+                    f"Take those first (deltotal, moveaccount --total), or use --into.")
+            unlinked = []
+            for f in feeders:
+                _set_slots(db, f['id'], [t for t in _slots(f) if t.upper() != name.upper()])
+                unlinked.append(f"{f['report']}:{f['acct_name'] or f['id']}")
+            db.execute("DELETE FROM report_items WHERE id=?", (item['id'],))
+            _resequence(db, rpt['id'])
+            db.execute("DELETE FROM accounts WHERE id=?", (acct['id'],))
+            return {'report': rpt['name'], 'total': name, 'into': '', 'rolled_into': ','.join(out),
+                    'moved': [], 'unlinked': unlinked,
+                    '_audit': {'action': 'delete-total',
+                               'summary': f"deleted total {name} from {rpt['name']}, "
+                                          f"{len(unlinked)} link(s) into it taken off",
+                               'detail': {'report': rpt['name'], 'line': dict(item),
+                                          'account': dict(acct), 'unlinked': unlinked}}}
+        target = ''
+        if feeders and not into:
+            raise ValueError(f"{len(feeders)} line(s) roll into {name}. Name the total they "
+                             f"roll into instead: --into" + (f" {out[0]}" if out else " <TOTAL>")
+                             + f", or --unlink to have them stop rolling into {name}.")
+        if into:
+            tgt = db.execute("SELECT id, name, account_type FROM accounts WHERE name=? COLLATE NOCASE",
+                             (into,)).fetchone()
+            if not tgt:
+                raise ValueError(f"Total account not found: '{into}'")
+            if tgt['account_type'] != 'total':
+                raise ValueError(f"{tgt['name']} is a {tgt['account_type']} account; lines can "
+                                 f"only roll into a total.")
+            if tgt['id'] == acct['id']:
+                raise ValueError(f"{name} cannot roll into itself.")
+            if not db.execute("SELECT 1 FROM report_items WHERE account_id=?", (tgt['id'],)).fetchone():
+                raise ValueError(f"{tgt['name']} is on no report, so nothing would add it up.")
+            target = tgt['name']
+        moved = []
+        for f in feeders:
+            names = [(f[s] or '').upper() for s in slots]
+            if target.upper() in names:
+                raise ValueError(f"{f['acct_name']} already rolls into {target}; it would count twice.")
+            for s in slots:
+                if (f[s] or '').upper() == name.upper():
+                    db.execute(f"UPDATE report_items SET {s}=? WHERE id=?", (target, f['id']))
+            moved.append(f['acct_name'] or f['description'] or str(f['id']))
+        db.execute("DELETE FROM report_items WHERE id=?", (item['id'],))
+        _resequence(db, rpt['id'])
+        db.execute("DELETE FROM accounts WHERE id=?", (acct['id'],))
+        return {'report': rpt['name'], 'total': name, 'into': target, 'rolled_into': out[0] if out else '',
+                'moved': moved, 'unlinked': [],
+                '_audit': {'action': 'delete-total',
+                           'summary': f"deleted total {name} from {rpt['name']}"
+                                      + (f", {len(moved)} line(s) now roll into {target}" if moved else ''),
+                           'detail': {'report': rpt['name'], 'line': dict(item),
+                                      'account': dict(acct), 'into': target, 'moved': moved}}}
+    return _layout_guard('Removing the total', change)
+
+# ─── Taking links, totals and whole reports off ──────────────────────────
+# Converted or customized books may carry extra presentation reports (e.g.
+# FS-BS, FS-IS): caption accounts that nothing posts to, and a second total-to
+# slot on the working lines rolling into them. These doors take that layer off
+# without touching posted entries.
+# touching a posting. Same guard as every layout door; each writes an audit row.
+SLOTS = tuple(f'total_to_{n}' for n in range(1, 7))
+PROTECTED_REPORTS = ('BS', 'IS', 'TRX', 'AJE')   # the statements, the journals
+
+def _slots(item):
+    """The totals a line rolls into, in slot order."""
+    return [item[s] for s in SLOTS if item[s]]
+
+def _set_slots(db, item_id, names):
+    """Write a line's totals back packed into slot 1 up: slot 1 stays the line's
+    own chain for every door that reads it."""
+    names = list(names)[:6] + [''] * (6 - len(names))
+    db.execute("UPDATE report_items SET " + ', '.join(f"{s}=?" for s in SLOTS)
+               + " WHERE id=?", (*names, item_id))
+
+def _flows(items, live):
+    """Which posting accounts with entries reach each account, by how many
+    paths: exactly what compute_report_column adds up, at every date. Two
+    layouts with the same flows into a line show the same figure on it."""
+    from collections import Counter
+    tt, posting = {}, set()
+    for it in items:
+        n = it['acct_name']
+        if not n or (it['computed'] or ''):
+            continue
+        tt.setdefault(n, set()).update(_slots(it))
+        if it['account_type'] == 'posting':
+            posting.add(n)
+    memo = {}
+    def reach(n, stack):
+        if n in memo:
+            return memo[n]
+        out = Counter()
+        if n in stack:
+            return out
+        for t in tt.get(n, ()):
+            out[t] += 1
+            out.update(reach(t, stack | {n}))
+        memo[n] = out
+        return out
+    flows = {}
+    for p in posting & live:
+        flows.setdefault(p, Counter())[p] += 1
+        for t, k in reach(p, frozenset()).items():
+            flows.setdefault(t, Counter())[p] += k
+    return flows
+
+def unlink_total(report_name, line, total):
+    """Take ONE total-to link off a line on a report: the line stops rolling
+    into `total` and keeps every other total it rolls into (packed into slot 1
+    up). Any line, a total line included. `line` is an account or line:<id>.
+
+    Refused, nothing changed: the line does not roll into `total`; it is the
+    only total the line rolls into (the line would roll into nothing and its
+    figure drop out of the statement: moveaccount --total, deltotal or
+    delreport are the doors for that); a TRX-pinned line; or a NEW
+    report-check error. Layout only: no posting moves."""
+    total = (total or '').strip()
+    if not total:
+        raise ValueError("Name the total the line is to stop rolling into.")
+    def change(db):
+        rpt = _report_named(db, report_name)
+        item = _resolve_line(db, rpt, line)
+        if not item['acct_name']:
+            raise ValueError(f"Line {item['id']} on {rpt['name']} is a {_line_kind(item)}; "
+                             f"it rolls into nothing.")
+        name, have = item['acct_name'], _slots(item)
+        keep = [t for t in have if t.upper() != total.upper()]
+        if len(keep) == len(have):
+            raise ValueError(f"{name} on {rpt['name']} does not roll into {total.upper()}; it "
+                             f"rolls into {', '.join(have) or 'nothing'}.")
+        gone = next(t for t in have if t.upper() == total.upper())
+        if not keep:
+            raise ValueError(f"{gone} is the only total {name} rolls into on {rpt['name']}. "
+                             f"Unlinked, the line would roll into nothing and its figure "
+                             f"would drop out of the statement. Use moveaccount --total to "
+                             f"send it elsewhere, or deltotal / delreport to take it off.")
+        check_trx_pinned(item['id'])
+        _set_slots(db, item['id'], keep)
+        return {'report': rpt['name'], 'account': name, 'line_id': item['id'],
+                'unlinked': gone, 'was': have, 'now': keep,
+                '_audit': {'action': 'unlink-total',
+                           'summary': f"{name} on {rpt['name']} (line {item['id']}) no longer "
+                                      f"rolls into {gone}; rolls into {', '.join(keep)}",
+                           'detail': {'report': rpt['name'], 'line_id': item['id'],
+                                      'account': name, 'was': have, 'now': keep}}}
+    return _layout_guard('Unlinking', change)
+
+def _report_delete_plan(db, report_name, unlink):
+    """What deleting a report takes with it, or the refusal. Reads only."""
+    rpt = _report_named(db, report_name)
+    rname = rpt['name']
+    if rname.upper() in PROTECTED_REPORTS:
+        raise ValueError(f"{rname} is one of the books' own reports "
+                         f"({', '.join(PROTECTED_REPORTS)}); it cannot be deleted.")
+    items = [dict(r) for r in db.execute(
+        "SELECT ri.*, a.name AS acct_name, a.account_type, a.computed, r.name AS report "
+        "FROM report_items ri LEFT JOIN accounts a ON a.id=ri.account_id "
+        "JOIN reports r ON r.id=ri.report_id ORDER BY r.id, ri.position")]
+    mine = [i for i in items if i['report_id'] == rpt['id']]
+    others = [i for i in items if i['report_id'] != rpt['id']]
+    pinned = trx_pinned_item_ids()
+    if any(i['id'] in pinned for i in mine):
+        raise ValueError(PINNED_MSG)
+    elsewhere = {i['account_id'] for i in others if i['account_id']}
+    only_ids = list(dict.fromkeys(i['account_id'] for i in mine
+                                  if i['account_id'] and i['account_id'] not in elsewhere))
+    only = [dict(r) for r in db.execute(
+        f"SELECT * FROM accounts WHERE id IN ({','.join('?' * len(only_ids))}) ORDER BY name",
+        only_ids)] if only_ids else []
+    nlines = {r[0]: r[1] for r in db.execute(
+        "SELECT account_id, COUNT(*) FROM lines GROUP BY account_id")}
+    posted = [f"{a['name']} ({nlines[a['id']]} line(s))" for a in only if nlines.get(a['id'])]
+    if posted:
+        raise ValueError(f"{len(posted)} account(s) with postings sit only on {rname}: "
+                         f"{', '.join(posted[:12])}{' ...' if len(posted) > 12 else ''}. "
+                         f"Deleting {rname} would orphan their posted history. Put them on "
+                         f"another report first (placeaccount), or recode their entries.")
+    system = [a['name'] for a in only
+              if a['system'] or (a['computed'] or '') or a['name'].upper() in CHAIN_TOTALS
+              or a['name'].upper().startswith('RE.') or a['name'].upper() in OPENING_BLOCKED
+              or a['name'].upper() in (CONVERSION_ACCT, OPENING_RE_ACCT) + CONTROL_ACCTS
+              or is_aje_journal(a['id'])]
+    if system:
+        raise ValueError(f"{', '.join(system)} live(s) only on {rname} and the books stand on "
+                         f"them; {rname} cannot be deleted.")
+    names = {a['name'].upper() for a in only}
+    held = []
+    for r in db.execute("SELECT id, account_name FROM import_rules"):
+        if (r['account_name'] or '').upper() in names:
+            held.append(f"import rule {r['id']} posts to {r['account_name']} (delrule it)")
+    for t in db.execute("SELECT id, collected_account, paid_account FROM tax_codes"):
+        for acc in (t['collected_account'], t['paid_account']):
+            if (acc or '').upper() in names:
+                held.append(f"tax code {t['id']} posts to {acc}")
+    held += [f"{a['name']} is linked to {a['interco_account']} in {a['interco_book']} "
+             f"(interco unlink it)" for a in only if (a['interco_book'] or '').strip()]
+    if held:
+        raise ValueError(f"Accounts living only on {rname} are still in use: "
+                         f"{'; '.join(held)}.")
+    unlinks, after = [], []
+    for i in others:
+        have = _slots(i)
+        drop = [t for t in have if t.upper() in names]
+        if drop:
+            keep = [t for t in have if t.upper() not in names]
+            unlinks.append({'report': i['report'], 'line_id': i['id'],
+                            'account': i['acct_name'] or '', 'drop': drop, 'keep': keep})
+            i = {**i, **dict(zip(SLOTS, keep + [''] * (6 - len(keep))))}
+        after.append(i)
+    if unlinks and not unlink:
+        per = {}
+        for u in unlinks:
+            per[u['report']] = per.get(u['report'], 0) + 1
+        raise ValueError(f"{len(unlinks)} line(s) on other reports roll into accounts that live "
+                         f"only on {rname} ({', '.join(f'{k} {v}' for k, v in per.items())}). "
+                         f"`delreport {rname} --unlink` lists them; add --apply to take those "
+                         f"links off and delete {rname}.")
+    stranded = [f"{u['account'] or 'line ' + str(u['line_id'])} on {u['report']}"
+                for u in unlinks if not u['keep']]
+    if stranded:
+        raise ValueError(f"{len(stranded)} line(s) on other reports roll ONLY into accounts on "
+                         f"{rname}: {', '.join(stranded[:12])}{' ...' if len(stranded) > 12 else ''}. "
+                         f"Unlinked they would roll into nothing; move them first "
+                         f"(moveaccount --total).")
+    live = {a['name'] for a in db.execute(
+        "SELECT name FROM accounts WHERE id IN (SELECT DISTINCT account_id FROM lines)")}
+    fb, fa = _flows(items, live), _flows(after, live)
+    changed = sorted({i['acct_name'] for i in after if i['acct_name']
+                      and fb.get(i['acct_name']) != fa.get(i['acct_name'])})
+    if changed:
+        raise ValueError(f"Deleting {rname} would change the figure on {len(changed)} line(s) "
+                         f"on other reports: {', '.join(changed[:12])}"
+                         f"{' ...' if len(changed) > 12 else ''}. They draw on {rname}; "
+                         f"rewire them first.")
+    kinds = {}
+    for i in mine:
+        k = _line_kind(i)
+        kinds[k] = kinds.get(k, 0) + 1
+    return {'report': rname, 'report_id': rpt['id'], 'lines': len(mine), 'line_kinds': kinds,
+            'accounts_removed': [{'account': a['name'], 'type': a['account_type'],
+                                  'description': a['description'] or '',
+                                  'gifi_code': a['gifi_code'] or ''} for a in only],
+            'accounts_kept': sorted({i['acct_name'] for i in mine
+                                     if i['account_id'] in elsewhere}),
+            'unlinks': unlinks, '_items': mine, '_accounts': only}
+
+def delete_report(report_name, unlink=False, apply=True):
+    """v196: delete a report and every line on it. An account left on no report
+    goes with it (it has no postings: that is a refusal); an account also on
+    another report keeps its record and its other lines.
+
+    unlink=False: refused while any line on another report rolls into an
+    account that lives only here. unlink=True: those links come off too (each
+    line keeps its other totals); with apply=False nothing changes and the
+    answer is the plan, the same refusals included.
+
+    Refused, nothing changed: BS, IS, TRX or AJE; a TRX-pinned line; an account
+    with postings that sits only here (its posted history would be orphaned); a
+    system account, the AR/AP control, or one an import rule, tax code or
+    intercompany link uses, living only here; a line elsewhere that would roll
+    into nothing; ANY figure on another report that would change (the flows
+    into every remaining line are compared, so no date can differ); or a NEW
+    report-check error. Layout only: no posting moves. One audit row."""
+    if unlink and not apply:
+        with get_db() as db:
+            plan = _report_delete_plan(db, report_name, unlink)
+        plan.pop('_items'); plan.pop('_accounts'); plan.pop('report_id')
+        plan['applied'] = False
+        return plan
+    def change(db):
+        plan = _report_delete_plan(db, report_name, unlink)
+        for u in plan['unlinks']:
+            _set_slots(db, u['line_id'], u['keep'])
+        db.execute("DELETE FROM report_items WHERE report_id=?", (plan['report_id'],))
+        for a in plan['_accounts']:
+            db.execute("DELETE FROM accounts WHERE id=?", (a['id'],))
+        db.execute("DELETE FROM meta WHERE key=?", (f"columns_{plan['report_id']}",))
+        db.execute("DELETE FROM reports WHERE id=?", (plan['report_id'],))
+        n_t = sum(1 for a in plan['_accounts'] if a['account_type'] == 'total')
+        detail = {'report': plan['report'], 'report_id': plan['report_id'],
+                  'lines': plan.pop('_items'), 'accounts': plan.pop('_accounts'),
+                  'unlinks': plan['unlinks']}
+        plan.pop('report_id')
+        plan['applied'] = True
+        plan['_audit'] = {'action': 'delete-report',
+                          'summary': f"deleted report {plan['report']}: {plan['lines']} line(s), "
+                                     f"{len(detail['accounts'])} account(s) removed ({n_t} total, "
+                                     f"{len(detail['accounts']) - n_t} posting, none with entries), "
+                                     f"{len(plan['unlinks'])} link(s) taken off other reports",
+                          'detail': detail}
+        return plan
+    return _layout_guard('Deleting the report', change)
+
+CONTROL_ACCTS = ('AR', 'AP')     # the receivable / payable control the subledgers feed
+
+def delete_account(account_name):
+    """v176: remove an EMPTY posting account: its line on every report, then
+    the account record (its GIFI codes go with the row). One db transaction.
+
+    Refused, with nothing changed, when the account has any transaction line
+    in any year, is a total or anything totals to it, is a system account
+    (RE chain, suspense, conversion, a year journal, computed lines) or the
+    AR/AP control, an import rule or a tax code points at it, it carries an
+    intercompany link, or a line is TRX-pinned. The report check runs after;
+    a NEW error puts everything back."""
+    account_name = (account_name or '').strip()
+    with get_db() as db:
+        acct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                          (account_name,)).fetchone()
+        if not acct:
+            raise ValueError(f"Account not found: '{account_name}'")
+        name = acct['name']
+        if acct['account_type'] != 'posting':
+            raise ValueError(f"{name} is a total account. Only an empty posting account "
+                             f"can be removed.")
+        feeds = db.execute(
+            "SELECT COUNT(*) FROM report_items WHERE " + ' OR '.join(
+                f"total_to_{n}=? COLLATE NOCASE" for n in range(1, 7)),
+            (name,) * 6).fetchone()[0]
+        if feeds:
+            raise ValueError(f"{feeds} line(s) total to {name}; it cannot be removed.")
+        up = name.upper()
+        if (acct['system'] or (acct['computed'] or '') or up in OPENING_BLOCKED
+                or up in (CONVERSION_ACCT, OPENING_RE_ACCT) or up.startswith('RE.')
+                or is_aje_journal(acct['id'])):
+            raise ValueError(f"{name} is a system account; it cannot be removed.")
+        if up in CONTROL_ACCTS:
+            raise ValueError(f"{name} is the {'receivable' if up == 'AR' else 'payable'} "
+                             f"control account; it cannot be removed.")
+        n = db.execute("SELECT COUNT(*) FROM lines WHERE account_id=?",
+                       (acct['id'],)).fetchone()[0]
+        if n:
+            raise ValueError(f"{name} has {n} transaction line(s). Only an account with "
+                             f"no entries in any year can be removed; recode them first.")
+        rules = [r['id'] for r in db.execute(
+            "SELECT id FROM import_rules WHERE account_name=? COLLATE NOCASE ORDER BY id",
+            (name,))]
+        if rules:
+            raise ValueError(f"Import rule(s) {', '.join(map(str, rules))} post to {name}; "
+                             f"delrule them first.")
+        taxes = [t['id'] for t in db.execute(
+            "SELECT id FROM tax_codes WHERE collected_account=? COLLATE NOCASE "
+            "OR paid_account=? COLLATE NOCASE ORDER BY id", (name, name))]
+        if taxes:
+            raise ValueError(f"Tax code(s) {', '.join(taxes)} post to {name}; it cannot "
+                             f"be removed.")
+        if (acct['interco_book'] or '').strip():
+            raise ValueError(f"{name} is linked to {acct['interco_account']} in "
+                             f"{acct['interco_book']}; interco unlink first.")
+        items = db.execute(
+            "SELECT ri.*, r.name AS report FROM report_items ri JOIN reports r "
+            "ON r.id=ri.report_id WHERE ri.account_id=? ORDER BY r.id, ri.position",
+            (acct['id'],)).fetchall()
+        for it in items:
+            check_trx_pinned(it['id'])
+    before = {i['message'] for i in validate_report_chain()}
+    with get_db() as db:
+        for it in items:
+            db.execute("DELETE FROM report_items WHERE id=?", (it['id'],))
+            _resequence(db, it['report_id'])
+        db.execute("DELETE FROM accounts WHERE id=?", (acct['id'],))
+    issues = validate_report_chain()
+    new_errors = [i['message'] for i in issues
+                  if i['level'] == 'error' and i['message'] not in before]
+    if new_errors:
+        with get_db() as db:            # put the account and its lines back exactly
+            cols = list(acct.keys())
+            db.execute(f"INSERT INTO accounts({','.join(cols)}) VALUES"
+                       f"({','.join('?' * len(cols))})", tuple(acct[c] for c in cols))
+            for it in items:
+                cols = [c for c in it.keys() if c != 'report']
+                db.execute(f"INSERT INTO report_items({','.join(cols)}) VALUES"
+                           f"({','.join('?' * len(cols))})", tuple(it[c] for c in cols))
+                _resequence(db, it['report_id'])
+        raise ValueError("Removal refused, nothing changed — it would leave: "
+                         + '; '.join(new_errors))
+    return {'account': name, 'description': acct['description'] or '',
+            'gifi_code': acct['gifi_code'] or '',
+            'lines': [{'report': it['report'], 'description': it['description'] or '',
+                       'total_to': it['total_to_1'] or ''} for it in items],
+            'validate': [i for i in issues if i['message'] not in before]}
+
+def db_gifi(account_id):
+    with get_db() as db:
+        r = db.execute("SELECT gifi_code FROM accounts WHERE id=?", (account_id,)).fetchone()
+    return (r['gifi_code'] or '') if r else ''
+
+def add_account_placed(name, normal_balance, description='', report_name='',
+                       after_account='', total_to='', account_number='', gifi_code=''):
+    """Create a POSTING account and put it on a statement in ONE transaction:
+    either both happen or neither does — no orphan account left behind by a
+    placement that was refused."""
+    name = (name or '').strip().upper()
+    normal_balance = (normal_balance or '').strip().upper()
+    if not name:
+        raise ValueError("Account name is required.")
+    if normal_balance not in ('D', 'C'):
+        raise ValueError("normal_balance must be 'D' or 'C'.")
+    if not (report_name or '').strip():
+        raise ValueError("A posting account must be placed on a report (e.g. BS or IS) "
+                         "or its postings drop off the statements.")
+    gifi_code = validate_gifi(gifi_code)     # explicit code wins; else the group's
+    with get_db() as db:
+        if db.execute("SELECT 1 FROM accounts WHERE name=? COLLATE NOCASE", (name,)).fetchone():
+            raise ValueError(f"Account '{name}' already exists.")
+        cur = db.execute(
+            "INSERT INTO accounts(name, normal_balance, description, account_type, account_number, "
+            "gifi_code) VALUES(?,?,?,?,?,?)", (name, normal_balance, description or '', 'posting',
+                                               account_number or '', gifi_code))
+        account_id = cur.lastrowid
+        plan = _plan_placement(db, report_name, name, after_account, total_to)
+        item_id = _apply_placement(db, plan)
+        gifi_now = db.execute("SELECT gifi_code FROM accounts WHERE id=?",
+                              (account_id,)).fetchone()['gifi_code'] or ''
+    return {'account_id': account_id, 'name': name, 'report_item_id': item_id,
+            'report': plan['report'], 'total_to': plan['total_to'], 'indent': plan['indent'],
+            'gifi_code': gifi_now}
 
 # ─── Transactions & Lines ─────────────────────────────────────────
 
@@ -1545,7 +3378,7 @@ def _meta_on(db, key, default=''):
     return row['value'] if row else default
 
 
-def _entry_error(date_str, lines, totals, lock, ceiling):
+def _entry_error(date_str, lines, totals, lock, ceiling, lock_words=''):
     """The posting rules, as pure checks over data already in hand.
 
     ONE definition, called by BOTH doors — the single-entry door
@@ -1567,7 +3400,7 @@ def _entry_error(date_str, lines, totals, lock, ceiling):
             return (f"Cannot post to '{totals[acct_id]}' — it is a total account. "
                     f"Post to a detail account instead.")
     if lock and date_str <= lock:
-        return (f"Date {date_str} is on or before the lock date ({lock}). "
+        return (f"Date {date_str} is on or before the {lock_words or f'lock date ({lock})'}. "
                 f"Posting is not allowed.")
     if ceiling and date_str > ceiling:
         return (f"Date {date_str} is after the fiscal year end ({ceiling}). "
@@ -1596,13 +3429,14 @@ def _post_transaction_db(db, date_str, reference, description, lines, _bypass_ce
     totals = {r['id']: r['name'] for r in db.execute(
         f"SELECT id, name FROM accounts WHERE id IN ({slots}) AND account_type='total'",
         [l[0] for l in lines])}
-    err = _entry_error(date_str, lines, totals,
-                       _meta_on(db, 'lock_date'),
-                       '' if _bypass_ceiling else fiscal_ceiling())
+    lock, words = effective_lock(db)
+    err = _entry_error(date_str, lines, totals, lock,
+                       '' if _bypass_ceiling else fiscal_ceiling(), words)
     if err:
         raise ValueError(err)
-    cur = db.execute("INSERT INTO transactions(date, reference, description, import_batch) VALUES(?,?,?,?)",
-        (date_str, reference, description, batch))
+    cur = db.execute("INSERT INTO transactions(date, reference, description, import_batch, created_by) "
+                     "VALUES(?,?,?,?,?)",
+        (date_str, reference, description, batch, current_actor(db)['id']))
     txn_id = cur.lastrowid
     for i, (acct_id, amount, desc) in enumerate(lines):
         db.execute("INSERT INTO lines(transaction_id, account_id, amount, description, sort_order) VALUES(?,?,?,?,?)",
@@ -1611,7 +3445,32 @@ def _post_transaction_db(db, date_str, reference, description, lines, _bypass_ce
 
 def add_transaction(date_str, reference, description, lines, _bypass_ceiling=False):
     with get_db() as db:
-        return _post_transaction_db(db, date_str, reference, description, lines, _bypass_ceiling)
+        tid = _post_transaction_db(db, date_str, reference, description, lines, _bypass_ceiling)
+        _audit_post(db, tid)
+        return tid
+
+def add_memo_line(account_id, date_str, reference, description):
+    """A dated memo line in a ledger: ONE line, zero amount.
+    By design it is the one transaction with a single line (it moves nothing).
+    The browser wrote it with its own INSERTs; now one door, with the date
+    fence and no total account (a note on a total would sit on a line the
+    statements build from other lines)."""
+    acct = get_account(account_id)
+    if not acct:
+        raise ValueError(f"Account not found: id {account_id}")
+    if acct['account_type'] == 'total':
+        raise ValueError(f"'{acct['name']}' is a total account; a memo line goes on a detail account.")
+    err = date_fence_error(date_str)
+    if err:
+        raise ValueError(err)
+    with get_db() as db:
+        tid = db.execute("INSERT INTO transactions(date, reference, description, created_by) "
+                         "VALUES(?,?,?,?)", (date_str, reference or generate_ref(), description,
+                                             current_actor(db)['id'])).lastrowid
+        db.execute("INSERT INTO lines(transaction_id, account_id, amount, description, sort_order) "
+                   "VALUES(?,?,0,?,0)", (tid, account_id, description))
+        _audit_post(db, tid, 'memo')
+    return tid
 
 def add_simple_transaction(date_str, reference, description, debit_acct_id, credit_acct_id, amount_cents):
     return add_transaction(date_str, reference, description, [
@@ -1643,6 +3502,25 @@ def _post_batch_db(db, txns, prefix='imp', avoid=''):
             ids.append(_post_transaction_db(db, d, ref, desc, lines, batch=batch_id))
         except ValueError as e:
             raise ValueError(f"row {row_num} ('{str(desc)[:40]}'): {e}")
+    # v189: ONE log line for the batch (each entry carries created_by itself).
+    dates = sorted(t[0] for t in txns)
+    span = f"#{ids[0]}-#{ids[-1]}" if len(ids) > 1 else f"#{ids[0]}"
+    if prefix == AJE_PREFIX:
+        # v191: an adjustment is laid down one 2-line transaction per LEG, all
+        # sharing its reference. Counting transactions read as N postings to
+        # anyone auditing (one 2-leg AJE would read as "2 entries").
+        # Count the adjustments; the legs are the detail.
+        refs = list(dict.fromkeys(str(t[1] or '') for t in txns))
+        what = (f"posted {len(refs)} adjusting entr{'y' if len(refs) == 1 else 'ies'} "
+                f"({', '.join(refs[:6])}{', ...' if len(refs) > 6 else ''}) in batch {batch_id}: "
+                f"{len(ids)} leg{'s' if len(ids) != 1 else ''} as transactions {span}")
+    else:
+        what = (f"posted batch {batch_id}: {len(ids)} entr{'y' if len(ids) == 1 else 'ies'}, "
+                f"{span}")
+    _audit(db, 'post-batch', batch=batch_id,
+           summary=f"{what}, dated {dates[0]} to {dates[-1]}",
+           detail={'count': len(ids), 'first_txn': ids[0], 'last_txn': ids[-1]}
+                  | ({'adjustments': refs} if prefix == AJE_PREFIX else {}))
     return batch_id, ids
 
 
@@ -1659,11 +3537,11 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
     batch, naming the row, with nothing written.
 
     Why it exists: the per-entry door re-read `meta` for every transaction, and
-    `get_meta` opens its own connection. On a converted legacy book that was a
+    `get_meta` opens its own connection. On a large converted book that was a
     million fresh OS handles on books.db — profiled at 88% of import cost even
     on a quiet machine, and far worse on Windows, where a scanner inspects each
     open. Bulk data gets a bulk door. See [feedback] GridTRX is a bulk data
-    processor, not an audit-trail ledger.
+    processor; the audit log (v189) records a bulk batch as ONE line.
 
     txns: an iterable of (date_str, reference, description,
           [(account_id, amount_cents, line_desc), ...]). Consumed lazily, so a
@@ -1679,7 +3557,8 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
         totals = {r['id']: r['name'] for r in
                   db.execute("SELECT id, name FROM accounts WHERE account_type='total'")}
         known = {r['id'] for r in db.execute("SELECT id FROM accounts")}
-        lock = _meta_on(db, 'lock_date')
+        lock, words = effective_lock(db)
+        me = current_actor(db)['id']
         ceiling = '' if bypass_ceiling else fiscal_ceiling()
         # AUTOINCREMENT keeps its own counter, which sits ABOVE max(id) once rows
         # have been deleted. Take the higher of the two or the explicit ids
@@ -1692,7 +3571,7 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
         def flush():
             if tbuf:
                 db.executemany("INSERT INTO transactions(id, date, reference, "
-                               "description, import_batch) VALUES(?,?,?,?,?)", tbuf)
+                               "description, import_batch, created_by) VALUES(?,?,?,?,?,?)", tbuf)
                 db.executemany("INSERT INTO lines(transaction_id, account_id, "
                                "amount, description, sort_order) VALUES(?,?,?,?,?)", lbuf)
                 tbuf.clear(); lbuf.clear()
@@ -1710,13 +3589,13 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
                     raise ValueError(
                         f"Row {ix + 1} ({date_str}): account id {acct_id} is not "
                         f"in this chart. Nothing was posted.")
-            err = _entry_error(date_str, lines, totals, lock, ceiling)
+            err = _entry_error(date_str, lines, totals, lock, ceiling, words)
             if err:
                 raise ValueError(f"Row {ix + 1} ({date_str}): {err} Nothing was posted.")
             if not reference or not str(reference).strip():
                 reference = generate_ref()
             base += 1
-            tbuf.append((base, date_str, reference, description, batch))
+            tbuf.append((base, date_str, reference, description, batch, me))
             for i, (acct_id, amount, desc) in enumerate(lines):
                 lbuf.append((base, acct_id, amount, desc, i))
             posted += 1
@@ -1724,6 +3603,8 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
                 tell('Posting transactions', posted, total)
                 flush()
         flush()
+        _audit(db, 'post-batch', batch=batch,
+               summary=f"posted batch {batch}: {posted} entries (bulk)", detail={'count': posted})
       except BaseException:
         # Chunked commits mean earlier chunks are already on disk, so
         # "nothing was posted" has to be MADE true rather than left to a
@@ -1739,6 +3620,54 @@ def post_bulk_batch(txns, batch, bypass_ceiling=False, progress=None, total=0):
     return batch, posted
 
 
+def import_grid_data(transactions):
+    """v185 — bring in transactions from a Grid data export (Tools → Import
+    data), through the door: every row checked first (accounts by name, not a
+    total, balanced, two lines or more, the date fence), ONE problem refuses
+    the file naming it, then ONE transaction tagged data-..., with each line's
+    reconciled tag carried across. It used to INSERT row by row, skip the bad
+    ones and post the rest, past the ceiling included.
+    Returns (batch, count)."""
+    by_name = {a['name'].upper(): a for a in get_accounts()}
+    problems, plan = [], []
+    for i, t in enumerate(transactions or [], start=1):
+        what = f"txn {i} {t.get('date', '')} '{str(t.get('description', ''))[:30]}'"
+        d = normalize_date(t.get('date', ''))
+        if not d:
+            problems.append(f"{what}: bad date"); continue
+        err = date_fence_error(d)
+        if err:
+            problems.append(f"{what}: {err}"); continue
+        lines, recs, bad = [], [], []
+        for ln in t.get('lines', []):
+            a = by_name.get(str(ln.get('account_name', '')).upper())
+            if not a:
+                bad.append(f"no account {ln.get('account_name')}")
+            elif a['account_type'] == 'total':
+                bad.append(f"{a['name']} is a total account")
+            else:
+                lines.append((a['id'], int(ln['amount']), ln.get('description', '') or ''))
+                recs.append(ln.get('reconciled', 0) or 0)
+        if bad:
+            problems.append(f"{what}: {'; '.join(bad)}"); continue
+        if len(lines) < 2 or sum(l[1] for l in lines):
+            problems.append(f"{what}: does not balance or has fewer than two lines"); continue
+        plan.append(((d, t.get('reference', '') or '', t.get('description', '') or '', lines), recs))
+    if problems:
+        raise ValueError(f"{len(problems)} transaction(s) cannot go in, so NOTHING was imported: "
+                         + '; '.join(problems[:8]) + ('; ...' if len(problems) > 8 else ''))
+    if not plan:
+        raise ValueError("No transactions in the file.")
+    with get_db() as db:
+        batch, ids = _post_batch_db(db, [p[0] for p in plan], 'data')
+        for tid, (_, recs) in zip(ids, plan):
+            lids = [r[0] for r in db.execute(
+                "SELECT id FROM lines WHERE transaction_id=? ORDER BY sort_order, id", (tid,))]
+            for lid, rec in zip(lids, recs):
+                if rec:
+                    db.execute("UPDATE lines SET reconciled=? WHERE id=?", (rec, lid))
+    return batch, len(ids)
+
 def post_import_batch(txns, prefix='imp'):
     """Atomically post a prepared list of transactions as one tagged batch.
 
@@ -1750,7 +3679,7 @@ def post_import_batch(txns, prefix='imp'):
         return _post_batch_db(db, txns, prefix)
 
 # SQL predicate: is a line reconciled? The reconciled column holds 0 (open) or a
-# TAG (LAP [Rec] value — statement date, payment ref, or plain 1). Text tags mean
+# TAG (statement date, payment ref, or plain 1). Text tags mean
 # `reconciled=1` no longer matches; use this expression instead.
 REC_SQL = "(l.reconciled IS NOT NULL AND l.reconciled NOT IN (0,''))"
 
@@ -1789,16 +3718,117 @@ def delete_import_batch(batch_id):
             f"WHERE t.import_batch=? AND {REC_SQL}", (batch_id,)).fetchone()[0]
         if rec:
             raise ValueError(f"Batch has {rec} reconciled line(s) — unreconcile them first if you really mean to delete it.")
-        lock = get_meta('lock_date', '')
+        lock, words = effective_lock(db)
         if lock:
             locked = db.execute("SELECT COUNT(*) FROM transactions WHERE import_batch=? AND date<=?",
                                 (batch_id, lock)).fetchone()[0]
             if locked:
-                raise ValueError(f"Batch has {locked} transaction(s) on or before the lock date ({lock}).")
+                raise ValueError(f"Batch has {locked} transaction(s) on or before the {words}.")
+        _audit_batch_delete(db, batch_id, n)
         db.execute("DELETE FROM lines WHERE transaction_id IN "
                    "(SELECT id FROM transactions WHERE import_batch=?)", (batch_id,))
         db.execute("DELETE FROM transactions WHERE import_batch=?", (batch_id,))
         return n
+
+def post_entries(entries, dry_run=False):
+    """v184 — post a list of entries in ONE transaction, tagged as one batch:
+    the batch door for an agent that would otherwise call `post` 200 times.
+
+    entries: [{'date', 'reference'?, 'description', 'lines': [{'account',
+    'cents'} ...]}]: account by name (or id), cents signed (+ debit,
+    - credit). Every entry must balance and pass the same guards as `post`
+    (_post_transaction_db). ALL OR NOTHING: an unknown account, a bad date or
+    one entry that breaks a rule refuses the whole list, naming the entry, and
+    nothing is posted. dry_run = all of it, then rolled back.
+    Returns {'batch', 'txn_ids', 'posted', 'dry_run'}; delete_import_batch
+    removes the batch whole."""
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("No entries given: expected a list of {date, description, lines}.")
+    by_name = {a['name'].upper(): a for a in get_accounts()}
+    by_id = {a['id']: a for a in by_name.values()}
+    txns, problems = [], []
+    for i, e in enumerate(entries, start=1):
+        if not isinstance(e, dict):
+            problems.append(f"entry {i}: not an object"); continue
+        d = normalize_date(str(e.get('date', '')))
+        if not d:
+            problems.append(f"entry {i}: bad date '{e.get('date', '')}'"); continue
+        lines, bad = [], False
+        for j, ln in enumerate(e.get('lines') or [], start=1):
+            ref = ln.get('account') if isinstance(ln, dict) else None
+            acct = by_id.get(ref) if isinstance(ref, int) else by_name.get(str(ref or '').strip().upper())
+            cents = ln.get('cents') if isinstance(ln, dict) else None
+            if not acct:
+                problems.append(f"entry {i} line {j}: no account '{ref}'"); bad = True; continue
+            if not isinstance(cents, int) or isinstance(cents, bool):
+                problems.append(f"entry {i} line {j}: cents must be a whole number of cents, got {cents!r}")
+                bad = True; continue
+            lines.append((acct['id'], cents, str(ln.get('description') or e.get('description') or '')))
+        if bad:
+            continue
+        txns.append((d, str(e.get('reference') or ''), str(e.get('description') or ''), lines))
+    if problems:
+        raise ValueError(f"{len(problems)} problem(s), so NOTHING was posted: "
+                         + '; '.join(problems[:10]) + ('; ...' if len(problems) > 10 else ''))
+    out = {'dry_run': bool(dry_run)}
+    try:
+        with get_db() as db:
+            try:
+                batch, ids = _post_batch_db(db, txns, 'post')
+            except ValueError as e:
+                raise ValueError(f"{str(e).replace('row ', 'entry ', 1)} Nothing was posted.") from None
+            out.update(batch=batch, txn_ids=ids, posted=len(ids))
+            if dry_run:
+                raise _DryRun()
+    except _DryRun:
+        out.update(batch=None, txn_ids=[])
+    return out
+
+
+def state_snapshot():
+    """v184 — everything an agent needs to decide its next move, in ONE call
+    (it used to take info + lock + ledger EX.SUSP + reconcile + check, stitched
+    together, and could act on something read three commands ago). Cents."""
+    anchor = fiscal_anchor() or {}
+    chk = check_books()
+    statuses = [c['status'] for c in chk['checks']]
+    susp = {}
+    with get_db() as db:
+        for a in suspense_accounts():
+            r = db.execute("SELECT COUNT(*), COALESCE(SUM(amount), 0) FROM lines "
+                           "WHERE account_id = ?", (a['id'],)).fetchone()
+            if r[0]:
+                susp[a['name']] = {'lines': r[0], 'cents': r[1]}
+        unrec = {}
+        for r in db.execute(f"""SELECT a.name,
+                     SUM(CASE WHEN {REC_SQL} THEN 0 ELSE 1 END) AS n,
+                     COALESCE(SUM(CASE WHEN {REC_SQL} THEN 0 ELSE l.amount END), 0) AS c
+                   FROM lines l JOIN accounts a ON a.id = l.account_id
+                   WHERE a.id IN (SELECT DISTINCT l2.account_id FROM lines l2 WHERE
+                                  {REC_SQL.replace('l.', 'l2.')})
+                   GROUP BY a.id ORDER BY a.name"""):
+            unrec[r['name']] = {'lines': r['n'], 'cents': r['c']}
+        txns = db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+    last = list_import_batches(1)
+    return {
+        'company': get_meta('company_name', ''),
+        'working_year_end': anchor.get('cy_end', ''),
+        'working_year_start': anchor.get('cy_start', ''),
+        'ceiling': fiscal_ceiling() or '',
+        'lock_date': get_meta('lock_date', '') or '',
+        'transactions': txns,
+        'openings': openings_state()['status'],
+        'suspense': susp,
+        'unreconciled': unrec,
+        'check': {'ok': 'error' not in statuses, 'errors': statuses.count('error'),
+                  'attention': statuses.count('attention'), 'summary': chk['summary'],
+                  'outstanding': [{'name': c['name'], 'status': c['status'], 'detail': c['detail']}
+                                  for c in chk['checks'] if c['status'] != 'ok']},
+        'last_import': ({'batch': last[0]['batch_id'], 'transactions': last[0]['txn_count'],
+                         'date_from': last[0]['date_from'], 'date_to': last[0]['date_to'],
+                         'account': last[0]['main_account']} if last else None),
+    }
+
 
 # ─── Opening balances (conversion) ─────────────────────────────────
 # ONE door for putting a client's opening position into Grid. Before this, the
@@ -1836,7 +3866,7 @@ def opening_batch():
     Derived from the data, not a flag: delete the batch and the books are back
     to needing openings, with nothing left over to contradict that."""
     # A prefix RANGE, not LIKE: SQLite will not use an index for LIKE, so the
-    # old form scanned every transaction — on a converted legacy book that is a
+    # old form scanned every transaction — on a large historical book that is a
     # million rows, on EVERY home page load. Same rows, 700x less work.
     lo = OPENING_PREFIX + '-'
     hi = OPENING_PREFIX + '.'      # '.' is the next byte up from '-', so
@@ -1913,7 +3943,7 @@ def opening_account_choices():
 
 # ─── The TRX report: fixed head, open body ─────────────────────────
 # TRX is NOT the conversion report, whatever its old title said. It is the
-# off-statement workings ledger inherited from LAP practice: the place for anything that
+# off-statement workings ledger: the place for anything that
 # belongs on no statement and in no subledger — recurring postings like
 # "25.SHTRX Expenses paid by shareholder 2025", holding accounts, workings. The
 # conversion happens to live at the top of it because it had nowhere better to
@@ -2200,17 +4230,27 @@ def _aje_txn_ids(db, journal_id, ref):
 def _delete_aje_db(db, journal_id, ref):
     """Remove every leg of one adjustment on an ALREADY-OPEN connection."""
     ids = _aje_txn_ids(db, journal_id, ref)
+    legs = []
     for tid in ids:
         rec = db.execute("SELECT COUNT(*) FROM lines WHERE transaction_id=? AND reconciled=1",
                          (tid,)).fetchone()[0]
         if rec:
             raise ValueError(f"{ref} has a reconciled line — unreconcile it before changing the entry.")
         d = db.execute("SELECT date FROM transactions WHERE id=?", (tid,)).fetchone()['date']
-        lock = get_meta('lock_date', '')
+        lock, words = effective_lock(db)
         if lock and d <= lock:
-            raise ValueError(f"{ref} is dated {d}, on or before the lock date ({lock}).")
+            raise ValueError(f"{ref} is dated {d}, on or before the {words}.")
+        legs.append((tid, _txn_snapshot(db, tid)))
         db.execute("DELETE FROM lines WHERE transaction_id=?", (tid,))
         db.execute("DELETE FROM transactions WHERE id=?", (tid,))
+    if legs:
+        # ONE audit line per adjustment, its legs as the detail (one line per
+        # leg would read as several deletions).
+        span = f"#{ids[0]}-#{ids[-1]}" if len(ids) > 1 else f"#{ids[0]}"
+        _audit(db, 'delete-aje', ids[0],
+               summary=f"deleted adjusting entry {ref}: {len(legs)} leg{'s' if len(legs) != 1 else ''} "
+                       f"as transactions {span}; was " + '; '.join(_snap_words(s) for _, s in legs),
+               detail={'ref': ref, 'legs': [{'txn': t, 'before': s} for t, s in legs]})
     return len(ids)
 
 def post_aje(journal_id, ref, entry_date, description, rows, replace_ref=None):
@@ -2302,6 +4342,27 @@ def delete_aje(journal_id, ref):
     return n
 
 
+
+def drop_empty_duplicate_reports():
+    """v173: before v173 `new` made AJE and TRX twice — the second copy of each
+    EMPTY. Two reports with one name: every lookup by name finds the first, so
+    the second is dead weight that shows twice in every list. Drop a duplicate
+    only when it holds NO lines; the one with lines (or else the oldest) stays.
+    Two populated reports with one name are left alone — that is a human's call.
+    Returns the names/ids dropped. Idempotent; runs from init_db."""
+    dropped = []
+    with get_db() as db:
+        for (name,) in db.execute("SELECT name FROM reports GROUP BY name "
+                                  "HAVING COUNT(*) > 1").fetchall():
+            reps = db.execute(
+                "SELECT r.id, (SELECT COUNT(*) FROM report_items i WHERE i.report_id=r.id) n "
+                "FROM reports r WHERE r.name=? ORDER BY r.id", (name,)).fetchall()
+            keep = next((r['id'] for r in reps if r['n']), reps[0]['id'])
+            for r in reps:
+                if r['id'] != keep and r['n'] == 0:
+                    db.execute("DELETE FROM reports WHERE id=?", (r['id'],))
+                    dropped.append(f"{name} #{r['id']}")
+    return dropped
 
 def ensure_trx_layout():
     """Force the TRX head into shape, on EVERY open, for every file however old.
@@ -2460,11 +4521,11 @@ def validate_opening_rows(conversion_date, rows, expected_re_cents=None):
             _date.fromisoformat(conversion_date)
         except ValueError:
             out['errors'].append(f"'{conversion_date}' is not a date (use yyyy-mm-dd).")
-    lock = get_meta('lock_date', '')
+    lock, words = effective_lock()
     if conversion_date and lock and conversion_date <= lock:
         out['errors'].append(
-            f"The conversion date ({conversion_date}) is on or before the lock date ({lock}). "
-            f"Move the lock date back before posting opening balances.")
+            f"The conversion date ({conversion_date}) is on or before the {words}. "
+            f"Move it back before posting opening balances.")
 
     # Which accounts report on the income statement — one scan, memoised for
     # this call, used only for the "that belongs inside opening RE" warning.
@@ -2675,13 +4736,14 @@ def _delete_batch_db(db, batch_id):
         f"WHERE t.import_batch=? AND {REC_SQL}", (batch_id,)).fetchone()[0]
     if rec:
         raise ValueError(f"{rec} line(s) in this conversion are reconciled — unreconcile them first.")
-    lock = get_meta('lock_date', '')
+    lock, words = effective_lock(db)
     if lock:
         locked = db.execute("SELECT COUNT(*) FROM transactions WHERE import_batch=? AND date<=?",
                             (batch_id, lock)).fetchone()[0]
         if locked:
             raise ValueError(f"{locked} entry(s) in this conversion are on or before the "
-                             f"lock date ({lock}). Move the lock date back first.")
+                             f"{words}. Move it back first.")
+    _audit_batch_delete(db, batch_id, n)
     db.execute("DELETE FROM lines WHERE transaction_id IN "
                "(SELECT id FROM transactions WHERE import_batch=?)", (batch_id,))
     db.execute("DELETE FROM transactions WHERE import_batch=?", (batch_id,))
@@ -2741,14 +4803,25 @@ def update_transaction(txn_id, date_str, reference, description, lines, allow_op
     total = sum(l[1] for l in lines)
     if total != 0:
         raise ValueError(f"Transaction does not balance: off by {total/100:.2f}")
-    lock = get_meta('lock_date', '')
-    if lock and date_str <= lock:
-        raise ValueError(f"Date {date_str} is on or before the lock date ({lock}).")
+    # v185: the new date gets the whole fence (it had the lock but not the
+    # ceiling), and the CURRENT date must not be locked either: checking only
+    # the new date let a locked entry be edited by moving it out of the period.
+    err = date_fence_error(date_str)
+    if err:
+        raise ValueError(err)
     with get_db() as db:
+        lock, words = effective_lock(db)
+        cur = db.execute("SELECT date FROM transactions WHERE id=?", (txn_id,)).fetchone()
+        if not cur:
+            raise ValueError(f"Transaction {txn_id} not found.")
+        if lock and cur['date'] <= lock:
+            raise ValueError(f"Transaction {txn_id} ({cur['date']}) is in the locked period "
+                             f"(on or before the {words}); it cannot be edited.")
+        before = _txn_snapshot(db, txn_id)
         if not allow_opening and is_opening_txn(txn_id, db):
             raise ValueError(OPENING_EDIT_WARNING)
         # Reconciled lines are settled against an external statement — changing
-        # them silently breaks the reconciliation (LAP rule: unreconcile first).
+        # them silently breaks the reconciliation (unreconcile first).
         rec = reconciled_count(txn_id, db)
         if rec:
             raise ValueError(f"Transaction has {rec} reconciled line(s) — "
@@ -2771,20 +4844,109 @@ def update_transaction(txn_id, date_str, reference, description, lines, allow_op
             doc_flag = line[4] if len(line) > 4 else 0
             db.execute("INSERT INTO lines(transaction_id, account_id, amount, description, reconciled, doc_on_file, sort_order) VALUES(?,?,?,?,?,?,?)",
                 (txn_id, acct_id, amount, desc, reconciled, doc_flag, i))
+        _audit_edit(db, txn_id, before)
+
+def recode_transaction(txn_id, from_account, to_account, tax_code=''):
+    """v172: change the account on ONE line of a posted transaction, in place.
+    The transaction keeps its number, date and every other line — the bank
+    line keeps its reconciliation tick, because it does not change. The lock
+    and the conversion's soft lock are obeyed, a reconciled line is never the
+    one recoded, and a total cannot be posted to.
+
+    tax_code: the line's amount is GROSS and is split into net + tax, the way
+    reclass does it (tax paid on a debit, tax collected on a credit). Refused
+    when the transaction already has a line on that tax account: the tax was
+    split once, and splitting it again would count it twice."""
+    with get_db() as db:
+        txn = db.execute("SELECT * FROM transactions WHERE id=?", (txn_id,)).fetchone()
+        if not txn:
+            raise ValueError(f"Transaction #{txn_id} not found.")
+        lock, words = effective_lock(db)
+        if lock and txn['date'] <= lock:
+            raise ValueError(f"Transaction #{txn_id} is dated {txn['date']}, on or before "
+                             f"the {words}.")
+        before = _txn_snapshot(db, txn_id)
+        if is_opening_txn(txn_id, db):
+            raise ValueError(OPENING_EDIT_WARNING + ' Recode refuses it; change it on the '
+                             'opening-balances screen.')
+        src = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                         ((from_account or '').strip(),)).fetchone()
+        if not src:
+            raise ValueError(f"Account not found: '{from_account}'")
+        dst = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                         ((to_account or '').strip(),)).fetchone()
+        if not dst:
+            raise ValueError(f"Account not found: '{to_account}'")
+        if dst['account_type'] == 'total':
+            raise ValueError(f"Cannot post to '{dst['name']}' — it is a total account.")
+        if dst['id'] == src['id'] and not tax_code:
+            raise ValueError("From and to are the same account — nothing to change.")
+        hits = db.execute("SELECT l.* FROM lines l WHERE l.transaction_id=? AND l.account_id=?",
+                          (txn_id, src['id'])).fetchall()
+        if not hits:
+            raise ValueError(f"Transaction #{txn_id} has no line on {src['name']}.")
+        if len(hits) > 1:
+            raise ValueError(f"Transaction #{txn_id} has {len(hits)} lines on {src['name']} — "
+                             f"change it on the browser edit screen.")
+        line = hits[0]
+        if db.execute(f"SELECT 1 FROM lines l WHERE l.id=? AND {REC_SQL}",
+                      (line['id'],)).fetchone():
+            raise ValueError(f"The {src['name']} line is reconciled — it is settled against "
+                             f"a statement. Reopen it first (reconcile {src['name']} reopen).")
+        tax = None
+        if tax_code:
+            tc = db.execute("SELECT * FROM tax_codes WHERE id=? COLLATE NOCASE",
+                            (tax_code.strip(),)).fetchone()
+            if not tc:
+                raise ValueError(f"Tax code not found: '{tax_code}'")
+            sp = tax_split(line['amount'], tc, 'paid' if line['amount'] > 0 else 'collected')
+            if sp:
+                tname = sp['tax_account']
+                tacct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
+                                   (tname,)).fetchone()
+                if not tacct:
+                    raise ValueError(f"Tax account '{tname}' not found.")
+                if db.execute("SELECT 1 FROM lines WHERE transaction_id=? AND account_id=?",
+                              (txn_id, tacct['id'])).fetchone():
+                    raise ValueError(f"Transaction #{txn_id} already has a {tacct['name']} "
+                                     f"line — the tax was split once. Recode without a tax code.")
+                tax_cents = sp['tax']
+                sign = 1 if line['amount'] > 0 else -1
+                tax = (tacct, tax_cents * sign, line['amount'] - tax_cents * sign, tc['id'])
+        if tax:
+            db.execute("UPDATE lines SET account_id=?, amount=? WHERE id=?",
+                       (dst['id'], tax[2], line['id']))
+            db.execute("UPDATE lines SET sort_order=sort_order+1 WHERE transaction_id=? "
+                       "AND sort_order>?", (txn_id, line['sort_order']))
+            db.execute("INSERT INTO lines(transaction_id, account_id, amount, description, "
+                       "reconciled, doc_on_file, sort_order) VALUES(?,?,?,?,0,?,?)",
+                       (txn_id, tax[0]['id'], tax[1], line['description'] or '',
+                        line['doc_on_file'], line['sort_order'] + 1))
+        else:
+            db.execute("UPDATE lines SET account_id=? WHERE id=?", (dst['id'], line['id']))
+        _audit_edit(db, txn_id, before, 'recode')
+    return {'txn_id': txn_id, 'date': txn['date'], 'from': src['name'], 'to': dst['name'],
+            'amount_cents': line['amount'],
+            'net_cents': tax[2] if tax else line['amount'],
+            'tax_code': tax[3] if tax else '', 'tax_account': tax[0]['name'] if tax else '',
+            'tax_cents': tax[1] if tax else 0}
 
 def delete_transaction(txn_id, allow_opening=False):
     with get_db() as db:
         if not allow_opening and is_opening_txn(txn_id, db):
             raise ValueError(OPENING_EDIT_WARNING + ' To replace the whole conversion, '
                              'delete it from the opening-balances screen and re-enter it.')
-        lock = get_meta('lock_date', '')
+        lock, words = effective_lock(db)
         if lock:
             txn = db.execute("SELECT date FROM transactions WHERE id=?", (txn_id,)).fetchone()
             if txn and txn['date'] <= lock:
-                raise ValueError(f"Cannot delete: transaction date {txn['date']} is on or before lock date ({lock}).")
+                raise ValueError(f"Cannot delete: transaction date {txn['date']} is on or before the {words}.")
         rec = reconciled_count(txn_id, db)
         if rec:
             raise ValueError(f"Cannot delete: {rec} reconciled line(s) — unreconcile them first.")
+        before = _txn_snapshot(db, txn_id)
+        if before:
+            _audit_delete(db, txn_id, before)
         db.execute("DELETE FROM transactions WHERE id=?", (txn_id,))
 
 def bulk_delete_transactions(txn_ids, allow_opening=False):
@@ -2792,7 +4954,7 @@ def bulk_delete_transactions(txn_ids, allow_opening=False):
     conversion entries — a sweep selection must never take the client's opening
     position with it."""
     with get_db() as db:
-        lock = get_meta('lock_date', '')
+        lock, _words = effective_lock(db)
         skipped = 0
         deleted = 0
         for tid in txn_ids:
@@ -2807,13 +4969,16 @@ def bulk_delete_transactions(txn_ids, allow_opening=False):
             if reconciled_count(tid, db):
                 skipped += 1
                 continue
+            before = _txn_snapshot(db, tid)
+            if before:
+                _audit_delete(db, tid, before)
             db.execute("DELETE FROM transactions WHERE id=?", (tid,))
             deleted += 1
         return deleted, skipped
 
 def _rec_tag(tag):
     """Normalize a reconcile tag: blank/0 → plain 1, else the tag itself
-    (LAP [Rec] semantics — the value groups items by statement/application)."""
+    (the value groups items by statement or payment application)."""
     tag = str(tag).strip() if tag is not None else ''
     return tag if tag not in ('', '0', '1') else 1
 
@@ -2849,6 +5014,56 @@ def batch_reconcile(line_ids, value=1):
         for lid in line_ids:
             db.execute("UPDATE lines SET reconciled=? WHERE id=?", (value, lid))
 
+def reconcile_lines(account_id, line_ids, tag='', reopen=False):
+    """Mark lines on ONE account cleared against a statement (tag = the
+    statement date or reference), or reopen them. Every id must be a
+    line on that account — a stray id is refused, never silently skipped, and
+    nothing is marked unless all of them are. Returns {count, value}."""
+    ids = []
+    for x in line_ids or []:
+        try:
+            ids.append(int(x))
+        except (TypeError, ValueError):
+            raise ValueError(f"'{x}' is not a line id.")
+    if not ids:
+        raise ValueError("No line ids given. List the uncleared lines first.")
+    value = 0 if reopen else _rec_tag(tag)
+    with get_db() as db:
+        q = ','.join('?' * len(ids))
+        found = {r['id'] for r in db.execute(
+            f"SELECT id FROM lines WHERE account_id=? AND id IN ({q})", [account_id] + ids)}
+        stray = [i for i in ids if i not in found]
+        if stray:
+            name = db.execute("SELECT name FROM accounts WHERE id=?", (account_id,)).fetchone()
+            raise ValueError(f"Not lines on {name['name'] if name else account_id}: "
+                             f"{', '.join(map(str, stray))}. Nothing marked.")
+        for lid in ids:
+            db.execute("UPDATE lines SET reconciled=? WHERE id=?", (value, lid))
+    return {'count': len(ids), 'value': value}
+
+def cleared_lines(account_id, date_from=None, date_to=None):
+    """v173: the lines on an account that ARE marked reconciled — the other half
+    of the uncleared list — each with its line id and its tag (the statement
+    date it cleared on; '' for a plain tick with no statement). What
+    `reconcile <account> reopen <ids>` takes."""
+    with get_db() as db:
+        rows = db.execute(f"""
+            SELECT l.id AS line_id, t.id AS txn_id, t.date, t.description,
+                   l.description AS line_desc, l.amount, l.reconciled
+            FROM lines l JOIN transactions t ON t.id = l.transaction_id
+            WHERE l.account_id=? AND {REC_SQL}
+              AND (? IS NULL OR t.date >= ?) AND (? IS NULL OR t.date <= ?)
+            ORDER BY t.date, l.id""",
+            (account_id, date_from, date_from, date_to, date_to)).fetchall()
+    out = []
+    for r in rows:
+        tag = r['reconciled']
+        out.append({'line_id': r['line_id'], 'txn_id': r['txn_id'], 'date': r['date'],
+                    'description': r['line_desc'] or r['description'] or '',
+                    'amount': r['amount'],
+                    'tag': '' if str(tag) in ('1', '1.0') else str(tag)})
+    return out
+
 def get_reconcile_summary(account_id):
     """Get reconciliation totals for an account."""
     with get_db() as db:
@@ -2864,8 +5079,180 @@ def get_reconcile_summary(account_id):
             (account_id,)).fetchone()[0] * sign
         return {'book_balance': book, 'cleared_balance': cleared, 'uncleared': book - cleared}
 
+# ─── Pinned balances ──────────────────────────────────────────────
+# A statement check-sum pin, done properly. Keying a bank ledger, you can pin
+# the statement closing balance on its last row so any fat-fingered date that
+# slides an entry in ahead of it shows up immediately as an off-balance pin.
+#
+# A pin is a sticky note on ONE line's running balance: the figure it should
+# be, and a memo. It posts nothing. The running balance at that line is
+# recomputed from the book every time it is asked for, so anything that
+# disturbs the history up to that line (a back-dated entry, a changed amount,
+# a deletion, a same-day entry slipped in ahead) turns the pin OFF. A real
+# error gets found and the pin goes back to ok by itself; a legitimate edit
+# gets the pin updated or removed. Anyone may do either: it is a bookkeeping
+# aid, not a control (the bank rec is the control).
+#
+# Amounts are stored RAW (+Dr / -Cr) like every line, and compared with the
+# RAW running balance, so the pin means the same thing at every door; the
+# browser shows it in the account's display sign.
+PIN_OK, PIN_OFF, PIN_GONE = 'ok', 'off', 'gone'
+
+def _running_at_lines(db, account_id, line_ids):
+    """The raw running balance at each of `line_ids` on the account, in ledger
+    order (date, transaction, line order, line id), from the first entry ever.
+    {line_id: cents}; a line not on the account is absent."""
+    want = set(line_ids)
+    out, run = {}, 0
+    if not want:
+        return out
+    for r in db.execute("""SELECT l.id, l.amount FROM lines l
+                           JOIN transactions t ON t.id = l.transaction_id
+                           WHERE l.account_id=?
+                           ORDER BY t.date, t.id, l.sort_order, l.id""", (account_id,)):
+        run += r['amount']
+        if r['id'] in want:
+            out[r['id']] = run
+    return out
+
+def _pin_row(p, now):
+    """One pin with its status. `now` = current raw running balance, or None
+    when the line is gone (deleted, or moved off the account)."""
+    if now is None:
+        status, diff = PIN_GONE, None
+    else:
+        diff = now - p['amount']
+        status = PIN_OK if diff == 0 else PIN_OFF
+    return {'id': p['id'], 'account_id': p['account_id'],
+            'account': p['account_name'] or '', 'line_id': p['line_id'],
+            'date': p['date'] or '', 'description': p['description'] or '',
+            'pinned': p['amount'], 'current': now, 'diff': diff,
+            'status': status, 'memo': p['memo'] or '',
+            'updated_at': p['updated_at'] or ''}
+
+def get_pins(account_id=None, only_off=False):
+    """Every pin (or one account's), with its status: 'ok' (ties), 'off' (the
+    running balance moved; `diff` = current - pinned) or 'gone' (the pinned
+    line was deleted or moved to another account). Ledger order. only_off keeps
+    the ones needing attention: off AND gone."""
+    with get_db() as db:
+        sql = """SELECT p.*, a.name AS account_name FROM pins p
+                 LEFT JOIN accounts a ON a.id = p.account_id"""
+        params = []
+        if account_id is not None:
+            sql += " WHERE p.account_id=?"
+            params.append(account_id)
+        pins = db.execute(sql + " ORDER BY p.account_id, p.date, p.line_id", params).fetchall()
+        by_acct = {}
+        for p in pins:
+            by_acct.setdefault(p['account_id'], []).append(p['line_id'])
+        now = {}
+        for aid, lids in by_acct.items():
+            now.update({(aid, k): v for k, v in _running_at_lines(db, aid, lids).items()})
+    out = [_pin_row(p, now.get((p['account_id'], p['line_id']))) for p in pins]
+    if only_off:
+        out = [p for p in out if p['status'] != PIN_OK]
+    return out
+
+def pin_balance(line_id, amount=None, memo=None):
+    """Pin the running balance at a line. amount = the raw figure it should be
+    (cents, +Dr/-Cr); None = take the running balance as it stands now (the
+    snapshot). One pin per line: pinning a pinned line updates it. memo=None
+    keeps an existing memo. Returns the pin with its status."""
+    try:
+        line_id = int(line_id)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{line_id}' is not a line id.")
+    if amount is not None and not isinstance(amount, int):
+        raise ValueError("A pinned balance is a whole number of cents.")
+    with get_db() as db:
+        ln = db.execute("""SELECT l.id, l.account_id, l.description AS ld,
+                                  t.date, t.description AS td
+                           FROM lines l JOIN transactions t ON t.id = l.transaction_id
+                           WHERE l.id=?""", (line_id,)).fetchone()
+        if not ln:
+            raise ValueError(f"No line {line_id}. List the ledger to see line ids.")
+        if amount is None:
+            amount = _running_at_lines(db, ln['account_id'], [line_id])[line_id]
+        old = db.execute("SELECT memo FROM pins WHERE line_id=?", (line_id,)).fetchone()
+        if memo is None:
+            memo = old['memo'] if old else ''
+        memo = str(memo).strip()
+        desc = ln['ld'] or ln['td'] or ''
+        if old:
+            db.execute("""UPDATE pins SET account_id=?, amount=?, memo=?, date=?, description=?,
+                          updated_at=datetime('now','localtime') WHERE line_id=?""",
+                       (ln['account_id'], amount, memo, ln['date'], desc, line_id))
+        else:
+            db.execute("""INSERT INTO pins(account_id, line_id, amount, memo, date, description)
+                          VALUES(?,?,?,?,?,?)""",
+                       (ln['account_id'], line_id, amount, memo, ln['date'], desc))
+        pid = db.execute("SELECT id FROM pins WHERE line_id=?", (line_id,)).fetchone()['id']
+        acct_name = db.execute("SELECT name FROM accounts WHERE id=?", (ln['account_id'],)).fetchone()
+        _audit(db, 'pin', summary=f"{'changed' if old else 'added'} pin #{pid} on {acct_name['name']} "
+                                  f"{ln['date']} line {line_id}: {fmt_amount_plain(amount)}"
+                                  + (f" ({memo})" if memo else ''),
+               detail={'pin': pid, 'line': line_id, 'amount': amount, 'memo': memo})
+    return next(p for p in get_pins(ln['account_id']) if p['id'] == pid)
+
+def line_for(account_id, txn_id):
+    """The one line a transaction has on an account: how the CLI names an entry
+    (the ledger shows transaction numbers). 'L<n>' names line n directly.
+    Refused when there is none, or more than one (a boomerang): then name the
+    line, L<n>."""
+    ref = str(txn_id).strip()
+    by_line = ref[:1] in ('L', 'l')
+    try:
+        n = int(ref[1:] if by_line else ref)
+    except (TypeError, ValueError):
+        raise ValueError(f"'{ref}' is not a transaction number (or L<line id>).")
+    with get_db() as db:
+        col = 'id' if by_line else 'transaction_id'
+        ids = [r['id'] for r in db.execute(
+            f"SELECT id FROM lines WHERE {col}=? AND account_id=?", (n, account_id))]
+        name = db.execute("SELECT name FROM accounts WHERE id=?", (account_id,)).fetchone()
+    name = name['name'] if name else account_id
+    if not ids:
+        raise ValueError(f"Line {n} is not on {name}." if by_line
+                         else f"Transaction {n} has no line on {name}.")
+    if len(ids) > 1:
+        raise ValueError(f"Transaction {n} has {len(ids)} lines on {name}; "
+                         f"name one: {', '.join('L' + str(i) for i in ids)}.")
+    return ids[0]
+
+def unpin(pin_id=None, line_id=None):
+    """Remove a pin, by its id or by the line it sits on. Returns True, or
+    raises when there is no such pin."""
+    with get_db() as db:
+        col, val = ('id', pin_id) if pin_id is not None else ('line_id', line_id)
+        p = db.execute(f"SELECT p.*, a.name FROM pins p LEFT JOIN accounts a ON a.id=p.account_id "
+                       f"WHERE p.{col}=?", (val,)).fetchone()
+        n = db.execute(f"DELETE FROM pins WHERE {col}=?", (val,)).rowcount
+        if n:
+            _audit(db, 'pin', summary=f"removed pin #{p['id']} on {p['name'] or '?'} {p['date']} "
+                                      f"line {p['line_id']} ({fmt_amount_plain(p['amount'])})",
+                   detail={'pin': p['id'], 'line': p['line_id']})
+    if not n:
+        raise ValueError(f"No pin {'#' + str(pin_id) if pin_id is not None else 'on line ' + str(line_id)}.")
+    return True
+
+def pins_off_through(as_of):
+    """Pins dated on or before `as_of` that do not tie: what locking a period
+    with a red pin in it should warn about. A warning, never a refusal."""
+    return [p for p in get_pins(only_off=True) if p['date'] and p['date'] <= as_of]
+
+def pins_off_warning(pins):
+    """The one sentence every door prints when a lock covers red pins."""
+    if not pins:
+        return ''
+    where = ', '.join(f"{p['account']} {p['date']}" for p in pins[:3])
+    more = f' and {len(pins) - 3} more' if len(pins) > 3 else ''
+    return (f"Warning: {len(pins)} pinned balance{'s' if len(pins) != 1 else ''} in the "
+            f"locked period no longer tie{'s' if len(pins) == 1 else ''} ({where}{more}). "
+            f"Locked anyway.")
+
 def account_history(account_id):
-    """LAP-style account history: per-month debits, credits, net and cumulative
+    """Account history: per-month debits, credits, net and cumulative
     balance (display sign), gap months filled, oldest first. Also flags fiscal
     year-end months so the view can rule them off."""
     acct = get_account(account_id)
@@ -2933,8 +5320,8 @@ def wp_relativize(abs_path):
     """Turn an absolute path — what the OS file navigator hands back — into the
     client-folder-relative link we store. Refuses anything outside the client
     folder: links are relative BY DESIGN so the engagement can be moved,
-    archived or Box-synced whole (the CaseWare absolute-path fragility we are
-    deliberately not repeating), and a file living elsewhere has no such link.
+    archived or synced whole (avoiding absolute-path fragility), and a file
+    living elsewhere has no such link.
     Stored with forward slashes on every platform."""
     base = wp_base()
     if not base:
@@ -2977,16 +5364,17 @@ def _file_dialog_cmds(start, title, directory=False):
     sysname = platform.system()
     if sysname == 'Windows':
         d = start.replace("'", "''")
+        t = title.replace("'", "''")
         if directory:
             ps = ("Add-Type -AssemblyName System.Windows.Forms;"
                   "$d = New-Object System.Windows.Forms.FolderBrowserDialog;"
-                  f"$d.Description = '{title}';"
+                  f"$d.Description = '{t}';"
                   f"$d.SelectedPath = '{d}';"
                   "if ($d.ShowDialog() -eq 'OK') { [Console]::Out.Write($d.SelectedPath) }")
         else:
             ps = ("Add-Type -AssemblyName System.Windows.Forms;"
                   "$d = New-Object System.Windows.Forms.OpenFileDialog;"
-                  f"$d.Title = '{title}';"
+                  f"$d.Title = '{t}';"
                   f"$d.InitialDirectory = '{d}';"
                   "$d.Filter = 'Documents|*.pdf;*.xlsx;*.xls;*.docx;*.doc;*.csv;"
                   "*.txt;*.jpg;*.jpeg;*.png;*.eml;*.msg;*.rtf|All files (*.*)|*.*';"
@@ -2994,9 +5382,10 @@ def _file_dialog_cmds(start, title, directory=False):
         cmds = [['powershell', '-NoProfile', '-STA', '-Command', ps]]
     elif sysname == 'Darwin':
         loc = start.replace('\\', '\\\\').replace('"', '\\"')
+        t = title.replace('\\', '\\\\').replace('"', '\\"')
         what = 'choose folder' if directory else 'choose file'
         cmds = [['osascript', '-e',
-                 f'POSIX path of ({what} with prompt "{title}" '
+                 f'POSIX path of ({what} with prompt "{t}" '
                  f'default location POSIX file "{loc}")']]
     else:
         zen = ['--file-selection', f'--title={title}',
@@ -3288,10 +5677,11 @@ def set_leadsheet(account_name, code):
     if len(code) > LEADSHEET_MAX:
         raise ValueError(f"Lead sheet code is at most {LEADSHEET_MAX} characters: {code!r}")
     with get_db() as db:
-        cur = db.execute("UPDATE accounts SET leadsheet=? WHERE name=? COLLATE NOCASE",
-                         (code, account_name))
-        if cur.rowcount == 0:
+        acct = db.execute("SELECT id FROM accounts WHERE name=? COLLATE NOCASE",
+                          (account_name,)).fetchone()
+        if not acct:
             raise ValueError(f"Account not found: {account_name}")
+        _set_account_fields(db, acct['id'], leadsheet=code)
 
 def statement_type_map():
     """account name → 'BS' | 'IS' | '' by walking total-to chains to the
@@ -3366,6 +5756,65 @@ def leadsheet_data(code):
     tpy = sum(r['py'] for r in rows)
     return {'code': code, 'rows': rows, 'cy': tcy, 'py': tpy, 'chg': tcy - tpy,
             'pct': ((tcy - tpy) / tpy * 100) if tpy else None, 'anchor': anchor}
+
+def chart_classification():
+    """v180 — every posting account with its two classifications side by side
+    (lead-sheet letter + GIFI code): the Chart screen, where both are assigned
+    together so each checks the other. An account the statements never show
+    (a subledger customer, an orphan) is listed too — no screen may be the
+    only way to reach a code.
+
+    Grouped by the first report each account appears on (report order, then
+    line order), then the accounts no report places. 'balance' is raw cents
+    the way the account's statement shows it: a balance-sheet account at the
+    working year-end, an income-statement account for the working year (the
+    lead-sheet rule). 'need' is check_books' 'GIFI coded' rule exactly: money
+    in it in any year, no code, not suspense; 'bad' is a code the T2 cannot
+    use."""
+    anchor = fiscal_anchor()
+    stypes = statement_type_map()
+    susp = {a['name'] for a in suspense_accounts()}
+    if anchor:
+        at_ye = get_all_account_balances(None, anchor['cy_end'])
+        in_fy = get_all_account_balances(anchor['cy_start'], anchor['cy_end'])
+    else:
+        at_ye = in_fy = get_all_account_balances()
+    ever = get_all_account_balances()
+    with get_db() as db:
+        accts = db.execute(
+            "SELECT * FROM accounts WHERE account_type != 'total' "
+            "AND COALESCE(computed, '') = '' ORDER BY name").fetchall()
+        placed = db.execute(
+            "SELECT ri.account_id, rp.id rid, rp.name rn, rp.description rd "
+            "FROM report_items ri JOIN reports rp ON rp.id = ri.report_id "
+            "WHERE ri.account_id IS NOT NULL "
+            "ORDER BY rp.sort_order, rp.id, ri.position").fetchall()
+    sections, home = {}, {}
+    for p in placed:
+        sections.setdefault(p['rid'], {'title': p['rd'] or p['rn'], 'report': p['rn'],
+                                       'report_id': p['rid'], 'rows': []})
+        home.setdefault(p['account_id'], (p['rid'], len(home)))
+    loose = {'title': 'Not on any report', 'report': '', 'report_id': None, 'rows': []}
+    for a in sorted(accts, key=lambda a: home.get(a['id'], (0, 0))[1]):
+        code, alt = a['gifi_code'] or '', a['gifi_code_else'] or ''
+        st = stypes.get(a['name'], '')
+        bal = (in_fy if st == 'IS' else at_ye).get(a['id'], 0)
+        money = bool(ever.get(a['id'], 0))
+        row = {'id': a['id'], 'name': a['name'], 'description': a['description'] or '',
+               'type': st, 'balance': bal, 'leadsheet': a['leadsheet'] or '',
+               'gifi_code': code, 'gifi_code_else': alt,
+               'gifi_title': GIFI_CODES.get(code, '') if code else '',
+               'gifi_else_title': GIFI_CODES.get(alt, '') if alt else '',
+               'money': money, 'suspense': a['name'] in susp,
+               'need': money and not code and a['name'] not in susp,
+               'bad': bool(code) and (code not in GIFI_CODES or code in _gifi.TOTALS)}
+        (sections[home[a['id']][0]] if a['id'] in home else loose)['rows'].append(row)
+    out = [s for s in sections.values() if s['rows']] + ([loose] if loose['rows'] else [])
+    rows = [r for s in out for r in s['rows']]
+    return {'sections': out, 'anchor': anchor, 'accounts': len(rows),
+            'need': sum(r['need'] for r in rows), 'bad': sum(r['bad'] for r in rows),
+            'uncoded': sum(not r['gifi_code'] for r in rows),
+            'no_leadsheet': sum(not r['leadsheet'] for r in rows)}
 
 def normalize_csv(rows_raw):
     """THE CSV pre-processor for the CLI and MCP import paths (one copy — the
@@ -3463,7 +5912,7 @@ def normalize_csv(rows_raw):
 
 def bump_next_ref(account_id):
     """Increment [Next Ref#] after a successful auto-numbered post. Manual
-    references never bump the counter (LAP rule)."""
+    references never bump the counter."""
     with get_db() as db:
         db.execute("UPDATE accounts SET next_ref = next_ref + 1 WHERE id=? AND next_ref > 0",
                    (account_id,))
@@ -3496,7 +5945,7 @@ def get_ledger(account_id, date_from=None, date_to=None, opening_balance=0):
         params = [account_id, account_id, account_id]   # CTE subquery, l2 != filter, WHERE l.account_id
         if date_from: sql += " AND t.date >= ?"; params.append(date_from)
         if date_to: sql += " AND t.date <= ?"; params.append(date_to)
-        sql += " GROUP BY l.id ORDER BY t.date, t.id, l.sort_order"
+        sql += " GROUP BY l.id ORDER BY t.date, t.id, l.sort_order, l.id"
         rows = db.execute(sql, params).fetchall()
         acct = get_account(account_id)
         sign = 1 if acct['normal_balance'] == 'D' else -1
@@ -3531,7 +5980,7 @@ def get_account_balance(account_id, date_from=None, date_to=None):
         return db.execute(sql, params).fetchone()['total']
 
 # ─── Flows: one side of the account, not the net ───────────────────
-# LAP doctrine: "debits and credits ARE the flows." The DEBIT side of AR is
+# Debits and credits ARE the flows: the DEBIT side of AR is
 # sales by customer; the CREDIT side of AP is purchases by supplier; the debit
 # side of inventory is purchases and the credit side is COGS. Netting throws
 # all of that away, which is why a net-only report cannot answer the questions
@@ -3540,10 +5989,9 @@ FLOW_DEBIT, FLOW_CREDIT = 'D', 'C'
 
 # A boomerang (an item and its cross-item on the SAME account — how a partial
 # payment leaves the invoice remainder open, ai.txt "BOOMERANG") nets to zero on
-# the account and is NOT a flow. LAP practice excludes it from the debit and credit views
-# for exactly that reason (p.182); counting it would inflate both sides by the
-# same invented amount. Detected structurally: within ONE transaction, the same
-# account carrying both signs.
+# the account and is NOT a flow. It is excluded from the debit and credit views
+# so counting it never inflates both sides by the same invented amount.
+# Detected structurally: within ONE transaction, the same account carrying both signs.
 _NOT_A_BOOMERANG = ("""
         AND NOT EXISTS (SELECT 1 FROM lines x
                         WHERE x.transaction_id = l.transaction_id
@@ -3609,7 +6057,7 @@ def get_all_account_balances(date_from=None, date_to=None, side=None):
 
 
 def proof_cents():
-    """The LAP PROOF line: every line amount in the book, added up. Zero, always.
+    """The PROOF line: every line amount in the book, added up. Zero, always.
 
     Derived from the cached whole-book balances rather than its own
     `SELECT SUM(amount) FROM lines`, so the header costs ONE scan of the book
@@ -3885,15 +6333,15 @@ def subledger_report_for_total(account_name):
 
 
 def migrate_re_computed():
-    """One-time, idempotent rewire to LAP-style retained earnings.
+    """One-time, idempotent rewire to perpetual retained earnings.
 
-    Target (the LAP model — one perpetual RE figure, no closing):
+    Target (perpetual retained-earnings model — one perpetual RE figure, no closing):
       - ONE Retained Earnings line on the BS (the perpetual `RE` total). No separate
         balance-sheet "CONVERSION" section.
-      - A SINGLE opening-balance posting account `RE.OB` (LAP "Opening Retained
+      - A SINGLE opening-balance posting account `RE.OB` ("Opening Retained
         Earnings") holds the conversion opening RE and totals into `RE` from the
         off-statement TRX workings report.
-      - NI / DIVPAID feed `RE` directly (LAP "Change to Retained Earnings" -> BS-RE).
+      - NI / DIVPAID feed `RE` directly (change to retained earnings -> BS-RE).
       - RE.OPEN / RE.CLOSE become computed display-only IS lines (open:RE / close:RE)
         that total_to nothing, so the BS RE stays independent & perpetual.
       - The obsolete RE.OFS "totals-to-nothing" plug and its self-cancelling pickup
@@ -3954,7 +6402,7 @@ def _migrate_re_body(RE_SCAFFOLD):
         if not (re and re_open and re_close):
             return False                       # not the standard RE chain — leave it alone
 
-        # Already in the clean LAP shape? -> nothing to do.
+        # Already in the clean perpetual RE shape? -> nothing to do.
         #
         # This must test for the TARGET SHAPE, not merely for the absence of the
         # legacy cruft. It used to test only the latter, and since v95 built
@@ -4012,7 +6460,7 @@ def _migrate_re_body(RE_SCAFFOLD):
                     db.execute("UPDATE lines SET account_id=? WHERE transaction_id=? AND account_id=?",
                                (susp['id'], tid, ofs['id']))
 
-        # 2. Single opening-RE account RE.OB (LAP "Opening Retained Earnings").
+        # 2. Single opening-RE account RE.OB ("Opening Retained Earnings").
         ob = acct('RE.OB')
         if not ob:
             db.execute("INSERT INTO accounts(name,description,normal_balance,account_type) "
@@ -4138,6 +6586,9 @@ def get_trial_balance(as_of_date=None):
 
 # ─── Search ───────────────────────────────────────────────────────
 def search_transactions(query, limit=100):
+    """Matching transactions, newest first. limit None/0 = every match; a
+    caller that caps must say so (v177: search_count gives the whole count)."""
+    limit = limit or -1                     # SQLite: LIMIT -1 = no limit
     with get_db() as db:
         q = f"%{query}%"
         return db.execute("""
@@ -4149,6 +6600,17 @@ def search_transactions(query, limit=100):
             WHERE t.description LIKE ? OR t.reference LIKE ? OR a.name LIKE ? OR l.description LIKE ?
             GROUP BY t.id ORDER BY t.date DESC LIMIT ?""", (q, q, q, q, limit)).fetchall()
 
+def search_count(query):
+    """How many transactions search_transactions would match, uncapped."""
+    with get_db() as db:
+        q = f"%{query}%"
+        return db.execute("""
+            SELECT COUNT(DISTINCT t.id) FROM transactions t
+            JOIN lines l ON l.transaction_id = t.id
+            JOIN accounts a ON l.account_id = a.id
+            WHERE t.description LIKE ? OR t.reference LIKE ? OR a.name LIKE ? OR l.description LIKE ?""",
+            (q, q, q, q)).fetchone()[0]
+
 # ─── Tax Codes ───────────────────────────────────────────────────
 def get_tax_codes():
     with get_db() as db:
@@ -4156,16 +6618,144 @@ def get_tax_codes():
 
 def get_tax_code(code_id):
     with get_db() as db:
-        return db.execute("SELECT * FROM tax_codes WHERE id=?", (code_id,)).fetchone()
+        return db.execute("SELECT * FROM tax_codes WHERE id=? COLLATE NOCASE",
+                          (str(code_id or '').strip(),)).fetchone()
 
-def save_tax_code(code_id, description, rate_percent, collected_account='', paid_account=''):
+def tax_split(gross_cents, tax_code, side):
+    """THE sales-tax split (v186). Every door splits GST/HST here, from the TAX
+    CODE the rules use: the rules, recode, suspense reclassify, and the
+    browser's F8/F9 and GST tick. There were five copies and two rate sources
+    (the tax code, and a separate Options rate), so two doors could disagree
+    about the same invoice. The operator: GST is the rules' job, one rate.
+
+    gross_cents is tax-INCLUSIVE; tax = gross x rate / (100 + rate), rounded to
+    the cent (unchanged from every copy it replaces). side: 'paid' (an ITC on a
+    purchase: the code's paid account, GST.IN if blank) or 'collected' (on a
+    sale: its collected account, GST.OUT if blank). tax_code: a code id or a
+    tax_codes row. Returns {'code', 'rate', 'tax', 'net', 'tax_account'} with
+    tax and net positive, or None when the code carries no tax (E, 0%)."""
+    tc = tax_code if hasattr(tax_code, 'keys') else get_tax_code(tax_code)
+    if not tc:
+        raise ValueError(f"Tax code not found: '{tax_code}'")
+    rate = tc['rate_percent'] or 0
+    if rate <= 0:
+        return None
+    if side not in ('paid', 'collected'):
+        raise ValueError(f"side must be 'paid' or 'collected', not {side!r}")
+    g = abs(gross_cents)
+    tax = round(g * rate / (100 + rate))
+    acct = (tc['paid_account'] or 'GST.IN') if side == 'paid' else (tc['collected_account'] or 'GST.OUT')
+    return {'code': tc['id'], 'rate': rate, 'tax': tax, 'net': g - tax, 'tax_account': acct}
+
+def gst_code():
+    """The tax code the browser's GST shortcuts use (F8/F9 on the ledger, the
+    GST tick on quick entry): Options → Sales tax. Not chosen yet = the code
+    that matches the rate Options used to keep (5/105 = 5%), else G5, else the
+    first code that carries tax. '' when the books have none."""
+    chosen = get_meta('gst_code', '')
+    if chosen and get_tax_code(chosen):
+        return get_tax_code(chosen)['id']
+    codes = [c for c in get_tax_codes() if (c['rate_percent'] or 0) > 0]
+    try:
+        num, den = int(get_meta('gst_rate_num', '5')), int(get_meta('gst_rate_den', '105'))
+        old_rate = round(100 * num / (den - num), 4)
+    except (ValueError, ZeroDivisionError):
+        old_rate = None
+    for pick in ([c for c in codes if round(c['rate_percent'], 4) == old_rate],
+                 [c for c in codes if c['id'].upper() == 'G5'], codes):
+        if pick:
+            return pick[0]['id']
+    return ''
+
+def _ensure_tax_account(acct_name, desc_fallback=''):
+    """Create a posting Current Liability tax account on BS (rolling into CL)
+    if it does not already exist. Used when save_tax_code(..., auto_create=True)
+    lets a user define a new tax rate + shorthand account name in one step."""
+    name = str(acct_name or '').strip().upper()
+    if not name:
+        return ''
+    existing = get_account_by_name(name)
+    if existing:
+        if existing['account_type'] != 'posting':
+            raise ValueError(f"'{existing['name']}' is a total account; tax posts to a detail account.")
+        return existing['name']
+    desc = (desc_fallback or '').strip() or name
+    aid = add_account(name, 'C', desc, 'posting')
+    bs = find_report_by_name('BS')
+    if bs:
+        # Place under Current Liabilities (CL) right after AP if present
+        cl = get_account_by_name('CL')
+        ap = get_account_by_name('AP')
+        pos = None
+        if ap:
+            items = get_report_items(bs['id'])
+            for it in items:
+                if it['account_id'] == ap['id']:
+                    pos = int(it['position']) + 1
+                    break
+        if pos is not None:
+            with get_db() as db:
+                db.execute("UPDATE report_items SET position = position + 1 "
+                           "WHERE report_id=? AND position >= ?", (bs['id'], pos))
+        add_report_item(
+            bs['id'], 'account', account_id=aid, description=desc,
+            indent=1, position=pos, total_to_1=cl['name'] if cl else '',
+        )
+    return name
+
+
+def save_tax_code(code_id, description, rate_percent, collected_account='', paid_account='',
+                  auto_create=False):
+    """Add or change a tax code: THE door (web Rules → Tax codes, CLI taxcode,
+    MCP save_tax_code). Each tax account must be a posting account in the chart.
+
+    Pass auto_create=True to automatically create any named tax account that
+    does not exist yet as a Current Liability on BS so a user can define a tax
+    rate + shorthand account name in one step."""
+    code = str(code_id or '').strip().upper()
+    if not code:
+        raise ValueError("A tax code needs a name (G5, H13, TX, VAT, E).")
+    try:
+        rate = float(rate_percent)
+    except (TypeError, ValueError):
+        raise ValueError(f"Rate '{rate_percent}' is not a number.")
+    if not 0 <= rate <= 100:
+        raise ValueError(f"Rate {rate} is not a percentage between 0 and 100.")
+    names = []
+    for what, name in (('collected', collected_account), ('paid', paid_account)):
+        name = str(name or '').strip()
+        if name:
+            a = get_account_by_name(name)
+            if not a:
+                if auto_create:
+                    lbl = f"{description} ({what})".strip() if description else f"Sales Tax ({what})"
+                    name = _ensure_tax_account(name, lbl)
+                else:
+                    raise ValueError(f"The {what} account '{name}' is not in the chart.")
+            else:
+                if a['account_type'] != 'posting':
+                    raise ValueError(f"'{a['name']}' is a total account; tax posts to a detail account.")
+                name = a['name']
+        names.append(name)
     with get_db() as db:
         db.execute("INSERT OR REPLACE INTO tax_codes(id, description, rate_percent, collected_account, paid_account) VALUES(?,?,?,?,?)",
-            (code_id, description, rate_percent, collected_account, paid_account))
+            (code, description or '', rate, names[0], names[1]))
+    return code
 
 def delete_tax_code(code_id):
+    """Remove a tax code. Refused while an import rule names it: those rules
+    would quietly stop splitting the tax (apply_rules finds no code)."""
     with get_db() as db:
-        db.execute("DELETE FROM tax_codes WHERE id=?", (code_id,))
+        tc = db.execute("SELECT id FROM tax_codes WHERE id=? COLLATE NOCASE",
+                        (str(code_id or '').strip(),)).fetchone()
+        if not tc:
+            raise ValueError(f"Tax code not found: '{code_id}'")
+        used = [str(r[0]) for r in db.execute(
+            "SELECT id FROM import_rules WHERE tax_code=? COLLATE NOCASE", (tc['id'],))]
+        if used:
+            raise ValueError(f"Tax code {tc['id']} is used by import rule(s) {', '.join(used)}; "
+                             f"change or delete those rules first.")
+        db.execute("DELETE FROM tax_codes WHERE id=?", (tc['id'],))
 
 # ─── Import Rules ────────────────────────────────────────────────
 def get_import_rules():
@@ -4183,6 +6773,20 @@ def save_import_rule(rule_id, keyword, account_name, tax_code='', priority=0, no
         else:
             db.execute("INSERT INTO import_rules(keyword, account_name, tax_code, priority, notes) VALUES(?,?,?,?,?)",
                 (keyword, account_name, tax_code, priority, notes))
+
+def check_rule_target(account_name, tax_code=''):
+    """v173: a rule must point at a posting account and, if it names one, a
+    tax code that exist — else every row it matches lands in suspense later.
+    Raises ValueError; returns the account's stored name."""
+    acct = get_account_by_name((account_name or '').strip())
+    if not acct:
+        raise ValueError(f"Account not found: '{account_name}'. Rule not saved.")
+    if acct['account_type'] == 'total':
+        raise ValueError(f"{acct['name']} is a total account — a rule must post to a "
+                         f"detail account. Rule not saved.")
+    if tax_code and not get_tax_code(tax_code):
+        raise ValueError(f"Tax code not found: '{tax_code}'. Rule not saved.")
+    return acct['name']
 
 def delete_import_rule(rule_id):
     with get_db() as db:
@@ -4217,21 +6821,10 @@ def apply_rules(description, amount_cents):
     
     if tax_id:
         tc = get_tax_code(tax_id)
-        if tc and tc['rate_percent'] > 0:
-            rate = tc['rate_percent']
-            # Amount is tax-inclusive. Split: tax = amount * rate / (100 + rate)
-            tax_cents = round(abs(amount_cents) * rate / (100 + rate))
-            net_cents = abs(amount_cents) - tax_cents
-            
-            # Determine which tax account to use
-            if amount_cents > 0:
-                # Money coming IN (revenue) → GST collected
-                tax_acct = tc['collected_account'] or 'GST.OUT'
-            else:
-                # Money going OUT (expense) → GST paid (ITC)
-                tax_acct = tc['paid_account'] or 'GST.IN'
-            
-            return acct_name, tax_id, {'net': net_cents, 'tax': tax_cents, 'tax_acct': tax_acct}
+        # Money IN (revenue) = tax collected; money OUT (expense) = tax paid (ITC)
+        sp = tax_split(amount_cents, tc, 'collected' if amount_cents > 0 else 'paid') if tc else None
+        if sp:
+            return acct_name, tax_id, {'net': sp['net'], 'tax': sp['tax'], 'tax_acct': sp['tax_account']}
     
     return acct_name, tax_id, None
 
@@ -4280,12 +6873,16 @@ def _extract_rule_keyword(description):
     s = _re.sub(r'\s+UNIT\s*\d+', '', s)
     s = _re.sub(r'\s*#\d+', '', s)
     s = _re.sub(r'\s+-\s+[A-Z]{2,3}$', '', s)  # trailing province codes
-    s = _re.sub(r'\s+-\s+[A-Z]+\s+[A-Z]{2}$', '', s)  # "- CALGARY AB"
+    s = _re.sub(r'\s+-\s+[A-Z]+\s+[A-Z]{2}$', '', s)  # "- CITY PR"
     s = _re.sub(r'\s+(JANUARY|FEBRUARY|MARCH|APRIL|MAY|JUNE|JULY|AUGUST|SEPTEMBER|OCTOBER|NOVEMBER|DECEMBER)\s*\d*', '', s)
     s = _re.sub(r'\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\s*\d*', '', s)
     s = _re.sub(r'\s+Q[1-4]$', '', s)
     s = _re.sub(r'\s+(MONTHLY|ANNUAL|QUARTERLY|WEEKLY|ONLINE|MOBILE)$', '', s)
     s = _re.sub(r'\s+\d{4,}$', '', s)  # trailing long numbers
+    # v168: a token carrying 4+ digits anywhere is a one-time reference
+    # (6WW472252243040, a confirmation no., a year), never the vendor — a rule
+    # keyed on it can never match again.
+    s = ' '.join(w for w in s.split() if sum(c.isdigit() for c in w) < 4)
     # Strip generic prefix/suffix words and separators
     s = _re.sub(r'\s*-\s*', ' ', s)  # normalize dashes to spaces
     s = s.strip()
@@ -4324,6 +6921,191 @@ def _rule_already_exists(keyword):
         if rk in kw_lower or kw_lower in rk:
             return True
     return False
+
+def learn_rules_from_history(source_account=None, date_from=None, date_to=None,
+                             min_count=3, min_share=0.80, limit=200,
+                             include_weak=False):
+    """Mine POSTED HISTORY for description -> account patterns and propose import rules.
+
+    The junior-accountant heuristic, encoded: look at what we did last year and
+    copy it. If PETROCAN always went to EX.FUEL, that is a rule. If 'TSF 5112952'
+    always landed in AP.SHARE, that is a rule too.
+
+    `reclassify_suspense` already learns ONE rule at a time, AFTER a person has
+    made the call. This mines years of accumulated judgement in a single pass —
+    which is what turns a converted book or a previous accountant's GL into
+    posted books instead of four hundred suspense rows.
+
+    Only two-line transactions are mined: that is the shape an import produces,
+    and it is the only shape where "the other side" is unambiguous. Multi-leg
+    entries — a converted book is full of them — are COUNTED and reported as
+    transactions_not_mined, never filtered away in silence.
+
+      source_account  mine transactions touching this account (a bank account);
+                      the target is the OTHER side. Omitted, the target is
+                      whichever side is on the INCOME STATEMENT — the ordinary
+                      categorise-the-bank-activity case. A transaction with two
+                      IS sides, or none, is skipped rather than guessed at.
+      min_count       how many times a keyword must appear to be called a rule
+      min_share       how concentrated it must be (0.80 = 4 of 5 to one account)
+      include_weak    also return the ones that fall short, marked 'suggestion'
+
+    JUDGEMENT STAYS WITH THE PERSON. This returns proposals and shows its work —
+    the competing accounts and their counts. Writing them is a separate call.
+    """
+    keyword_of = _extract_rule_keyword
+    stypes = statement_type_map() if not source_account else {}
+    src = None
+    if source_account:
+        src = get_account_by_name(source_account)
+        if not src:
+            raise ValueError(f"Account not found: {source_account}")
+
+    sql = """
+        WITH two AS (
+            SELECT l.transaction_id AS tid
+            FROM lines l JOIN transactions t ON t.id = l.transaction_id
+            WHERE 1=1 {dw}
+            GROUP BY l.transaction_id HAVING COUNT(*) = 2
+        )
+        SELECT t.id AS tid, t.description AS txn_desc,
+               l.description AS line_desc, l.amount AS amount, a.name AS acct
+        FROM two JOIN transactions t ON t.id = two.tid
+        JOIN lines l ON l.transaction_id = t.id
+        JOIN accounts a ON a.id = l.account_id
+        ORDER BY t.id"""
+    dw, params = '', []
+    if date_from: dw += ' AND t.date >= ?'; params.append(date_from)
+    if date_to:   dw += ' AND t.date <= ?'; params.append(date_to)
+
+    with get_db() as db:
+        rows = db.execute(sql.format(dw=dw), params).fetchall()
+
+    # Pair the two legs back up, then decide which side is the TARGET.
+    # What we are NOT mining has to be COUNTED, not filtered away in silence:
+    # a converted book carries grouped multi-leg entries, and "scanned 4,000"
+    # reads as complete when it was 4,000 of 12,000.
+    with get_db() as db:
+        legs = db.execute("""
+            SELECT n, COUNT(*) c FROM (
+                SELECT l.transaction_id, COUNT(*) n
+                FROM lines l JOIN transactions t ON t.id = l.transaction_id
+                WHERE 1=1 {dw} GROUP BY l.transaction_id) GROUP BY n""".format(dw=dw),
+            params).fetchall()
+    multi_leg = sum(r['c'] for r in legs if r['n'] != 2)
+
+    tally, sums, scanned, skipped = {}, {}, 0, {
+        'no_keyword': 0, 'ambiguous_side': 0, 'suspense': 0, 'not_source': 0,
+        'multi_leg_not_mined': multi_leg}
+    pairs = {}
+    for r in rows:
+        pairs.setdefault(r['tid'], []).append(r)
+
+    for tid, legs in pairs.items():
+        if len(legs) != 2:
+            continue
+        scanned += 1
+        if src:
+            tgt = [l for l in legs if l['acct'] != src['name']]
+            if len(tgt) != 1 or all(l['acct'] != src['name'] for l in legs):
+                skipped['not_source'] += 1
+                continue
+            leg = tgt[0]
+        else:
+            is_legs = [l for l in legs if stypes.get(l['acct']) == 'IS']
+            if len(is_legs) != 1:
+                skipped['ambiguous_side'] += 1
+                continue
+            leg = is_legs[0]
+        if leg['acct'].upper() == 'EX.SUSP':
+            skipped['suspense'] += 1
+            continue
+        kw = keyword_of(leg['line_desc'] or leg['txn_desc'] or '')
+        if not kw:
+            skipped['no_keyword'] += 1
+            continue
+        tally.setdefault(kw, {}).setdefault(leg['acct'], 0)
+        tally[kw][leg['acct']] += 1
+        sums[kw] = sums.get(kw, 0) + abs(leg['amount'])
+
+    proposals = []
+    for kw, accts in tally.items():
+        total = sum(accts.values())
+        ranked = sorted(accts.items(), key=lambda kv: (-kv[1], kv[0]))
+        top_acct, top_n = ranked[0]
+        share = top_n / total if total else 0
+        if top_n >= min_count and share >= min_share:
+            verdict = 'rule'
+        elif total >= 2 and share >= 0.50:
+            verdict = 'suggestion'
+        else:
+            verdict = 'noise'
+        if verdict == 'noise' or (verdict == 'suggestion' and not include_weak):
+            continue
+        proposals.append({
+            'keyword': kw,
+            'account': top_acct,
+            'count': top_n,
+            'seen': total,
+            'share': round(share, 3),
+            'total_cents': sums.get(kw, 0),
+            'verdict': verdict,
+            'covered_by_existing': _rule_already_exists(kw),
+            'competing': [{'account': a, 'count': n} for a, n in ranked[1:6]],
+        })
+
+    proposals.sort(key=lambda p: (-p['count'], -p['share'], p['keyword']))
+    dropped = len(proposals) - limit if len(proposals) > limit else 0
+    return {
+        'source_account': src['name'] if src else '',
+        'basis': 'the other side of every two-line entry on ' + src['name']
+                 if src else 'the income-statement side of every two-line entry',
+        'window': {'from': date_from or '', 'to': date_to or ''},
+        'transactions_scanned': scanned,
+        'transactions_not_mined': multi_leg,
+        'keywords_found': len(tally),
+        'proposals': proposals[:limit],
+        'not_listed': dropped,
+        'skipped': skipped,
+        'thresholds': {'min_count': min_count, 'min_share': min_share},
+    }
+
+
+def create_rules_from_history(accepted, priority=5, notes='learned from history'):
+    """Write the proposals a PERSON accepted. The other half of
+    learn_rules_from_history — deliberately separate, because accepting a rule
+    is judgement and mining for one is not.
+
+    accepted: [{'keyword':.., 'account':.., 'tax_code':..(optional)}, ...]
+    Refuses an unknown account and a keyword an existing rule already covers,
+    naming each — a rule pointing nowhere silently sends money to suspense.
+    """
+    if not accepted:
+        raise ValueError("Nothing accepted. Run learn_rules_from_history first "
+                         "and pass the proposals a person approved.")
+    written, refused = [], []
+    for a in accepted:
+        kw = (a.get('keyword') or '').strip()
+        acct_name = (a.get('account') or '').strip().upper()
+        tax = (a.get('tax_code') or '').strip()
+        if not kw or not acct_name:
+            refused.append({'keyword': kw, 'reason': 'keyword and account are both required'})
+            continue
+        acct = get_account_by_name(acct_name)
+        if not acct:
+            refused.append({'keyword': kw, 'reason': f"no account '{acct_name}'"})
+            continue
+        if acct['account_type'] != 'posting':
+            refused.append({'keyword': kw, 'reason': f"'{acct_name}' is a total account — you cannot post to it"})
+            continue
+        if _rule_already_exists(kw):
+            refused.append({'keyword': kw, 'reason': 'an existing rule already covers this keyword'})
+            continue
+        save_import_rule(None, kw, acct_name, tax, priority, notes)
+        written.append({'keyword': kw, 'account': acct_name, 'tax_code': tax})
+    return {'written': written, 'refused': refused,
+            'counts': {'written': len(written), 'refused': len(refused)}}
+
 
 def reclassify_suspense(txn_id, target_account_name, tax_code=''):
     """Reclassify a suspense transaction to the correct account in-place.
@@ -4379,21 +7161,13 @@ def reclassify_suspense(txn_id, target_account_name, tax_code=''):
 
     if tax_code:
         tc = get_tax_code(tax_code)
-        if tc and tc['rate_percent'] > 0:
-            rate = tc['rate_percent']
-            tax_cents = round(abs(susp_amount) * rate / (100 + rate))
-            net_cents = abs(susp_amount) - tax_cents
-            # Reapply sign
+        # Bank credit = money out = expense = ITC paid; bank debit = collected
+        sp = tax_split(susp_amount, tc, 'paid' if bank_line['amount'] < 0 else 'collected') if tc else None
+        if sp:
             sign = 1 if susp_amount > 0 else -1
-            net_signed = net_cents * sign
-            tax_signed = tax_cents * sign
-            # Determine tax account by direction
-            if bank_line['amount'] < 0:
-                # Bank credit = money going out = expense = ITCs
-                tax_acct_name = tc['paid_account'] or 'GST.IN'
-            else:
-                # Bank debit = money coming in = revenue = GST collected
-                tax_acct_name = tc['collected_account'] or 'GST.OUT'
+            net_signed = sp['net'] * sign
+            tax_signed = sp['tax'] * sign
+            tax_acct_name = sp['tax_account']
             tax_acct = get_account_by_name(tax_acct_name)
             if not tax_acct:
                 raise ValueError(f"Tax account '{tax_acct_name}' not found.")
@@ -4526,40 +7300,125 @@ def parse_amount(s):
     cents = int((Decimal(s) * 100).quantize(Decimal('1'), rounding=ROUND_HALF_UP))
     return -cents if neg else cents
 
-def normalize_date(s):
-    """Normalize a date string to YYYY-MM-DD. Handles OFX (YYYYMMDD), spelled-out
-    months (16-Jul-26), spreadsheet timestamps (2026-07-16 00:00:00) and the
-    common numeric formats. Returns None when the string is not a date —
-    callers report that as a bad row, so guessing here is worse than failing."""
-    s = str(s).strip().strip('"').strip("'")
-    if not s: return None
+def normalize_date(s, fmt='auto'):
+    """THE date reader, for every door (v185: the browser carried its own,
+    app._parse_date, and the two disagreed: '05/06/55' was 2055 at the CLI and
+    1955 in the browser; '31/12/2025' read only at the CLI, '2025.12.31' only
+    in the browser). Returns YYYY-MM-DD, or None when the string is not a date —
+    callers report that as a bad row, so guessing here is worse than failing.
 
-    # Drop a trailing time component — xlsx/xls date cells and some bank
-    # exports carry one ("2026-07-16 00:00:00", "7/16/2026 2:30 PM").
+    fmt: 'auto', or the file's own order for numeric dates: 'MDY', 'DMY',
+    'YMD'. In auto, nn/nn/yyyy is month-first, and day-first only when
+    month-first is impossible (31/12/2025). Two-digit years: 00-68 = 2000s,
+    69-99 = 1900s (Python's rule, the one the agent doors always used).
+    Handles ISO with - / . separators, YYYYMMDD (OFX, plausible years only),
+    spelled-out months, and spreadsheet timestamps."""
+    s = str(s or '').strip().strip('"').strip("'")
+    if not s or s.lower() in ('none', 'nat', 'null'):
+        return None
+    # Drop a trailing time component: xlsx/xls cells and some bank exports
+    # carry one ("2026-07-16 00:00:00", "7/16/2026 2:30 PM").
     m = _re.match(r'^(.*?)[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:[AaPp]\.?[Mm]\.?)?$', s)
     if m and m.group(1).strip():
         s = m.group(1).strip()
 
-    if len(s) == 10 and s[4] == '-' and s[7] == '-': return s
+    def ok(y, mo, d):
+        try:
+            return date(y, mo, d).strftime('%Y-%m-%d')
+        except ValueError:
+            return None
 
-    # OFX format: YYYYMMDD or YYYYMMDDHHMMSS. Only when the leading 4 digits are
-    # a plausible year — otherwise "06012025" (an 8-digit MMDDYYYY) used to be
-    # sliced into the year 0601.
+    def year(y):
+        return y if y >= 100 else (2000 + y if y <= 68 else 1900 + y)
+
+    # yyyy-mm-dd, yyyy/mm/dd, yyyy.mm.dd
+    m = _re.match(r'^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$', s)
+    if m:
+        return ok(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    # YYYYMMDD[HHMMSS] (OFX). Only a plausible year: "06012025" (an 8-digit
+    # MMDDYYYY) used to be sliced into the year 0601.
     if len(s) >= 8 and s[:8].isdigit() and 1950 <= int(s[:4]) <= 2099:
-        try: return datetime(int(s[0:4]), int(s[4:6]), int(s[6:8])).strftime('%Y-%m-%d')
-        except ValueError: return None
-
-    for fmt_str in ('%Y-%m-%d', '%m/%d/%Y', '%d/%m/%Y', '%Y/%m/%d',
-                    '%m-%d-%Y', '%d-%m-%Y', '%b %d, %Y', '%B %d, %Y',
-                    '%m/%d/%y', '%d/%m/%y', '%m-%d-%y', '%d-%m-%y',
-                    # spelled-out months — Amex and most card exports use these
-                    '%d-%b-%y', '%d-%b-%Y', '%d %b %Y', '%d %b %y',
-                    '%d-%B-%y', '%d-%B-%Y', '%d %B %Y', '%d %B %y',
-                    '%b %d %Y', '%B %d %Y', '%b-%d-%Y', '%b-%d-%y',
-                    '%Y-%b-%d', '%Y %b %d'):
-        try: return datetime.strptime(s, fmt_str).strftime('%Y-%m-%d')
-        except ValueError: continue
+        return ok(int(s[:4]), int(s[4:6]), int(s[6:8]))
+    # nn/nn/nn[nn] with - / . separators: the order is the file's
+    m = _re.match(r'^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$', s)
+    if m:
+        a, b, y = int(m.group(1)), int(m.group(2)), year(int(m.group(3)))
+        if fmt == 'DMY':
+            return ok(y, b, a)
+        if fmt == 'YMD':                     # yy/mm/dd
+            return ok(year(a), b, int(m.group(3))) if len(m.group(3)) == 2 else None
+        return ok(y, a, b) or (ok(y, b, a) if fmt == 'auto' else None)
+    # spelled-out months: 16-Jul-26, 31 May 2025, May 31, 2025, 2025 May 31
+    for f in ('%d-%b-%y', '%d-%b-%Y', '%d %b %Y', '%d %b %y', '%d/%b/%Y', '%d.%b.%Y',
+              '%d-%B-%y', '%d-%B-%Y', '%d %B %Y', '%d %B %y',
+              '%b %d, %Y', '%B %d, %Y', '%b %d %Y', '%B %d %Y', '%b-%d-%Y', '%b-%d-%y',
+              '%Y-%b-%d', '%Y %b %d', '%Y %B %d'):
+        try:
+            return datetime.strptime(s, f).strftime('%Y-%m-%d')
+        except ValueError:
+            continue
     return None
+
+
+def detect_date_format(date_strings):
+    """ONE reading for a whole file (v185: moved here from the browser so the
+    CLI and MCP imports read a file one way too; they used to decide each row
+    alone, so a day-first file could read day-first on the 31st and
+    month-first on the 5th). Returns (fmt, confidence, detail); fmt is only
+    meaningful for ambiguous numeric dates (MDY vs DMY). Month-name and ISO
+    dates are always unambiguous."""
+    import re
+    if not date_strings:
+        return 'MDY', 'low', 'no dates found'
+    
+    # Count how many parse successfully with auto
+    auto_ok = sum(1 for d in date_strings if normalize_date(d, 'auto') is not None)
+    
+    # YMD: year comes first
+    ymd_count = sum(1 for d in date_strings if re.match(r'^\d{4}[/\-.]', str(d)))
+    if ymd_count > len(date_strings) * 0.8:
+        return 'YMD', 'high', f'{ymd_count}/{len(date_strings)} start with 4-digit year'
+    
+    # Month names are unambiguous
+    month_count = sum(1 for d in date_strings if re.search(r'[A-Za-z]{3,}', str(d)))
+    if month_count > len(date_strings) * 0.8:
+        return 'auto', 'high', f'month names detected — dates are unambiguous ({auto_ok}/{len(date_strings)} parsed OK)'
+    
+    # MDY vs DMY: check if first or second component > 12
+    firsts, seconds = [], []
+    for d in date_strings:
+        m = re.match(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.]', str(d))
+        if m:
+            firsts.append(int(m.group(1)))
+            seconds.append(int(m.group(2)))
+    
+    if not firsts:
+        return 'MDY', 'low', 'could not parse date components'
+    
+    first_over_12 = any(v > 12 for v in firsts)
+    second_over_12 = any(v > 12 for v in seconds)
+    
+    if first_over_12 and not second_over_12:
+        return 'DMY', 'high', f'first component goes up to {max(firsts)} (must be day)'
+    if second_over_12 and not first_over_12:
+        return 'MDY', 'high', f'second component goes up to {max(seconds)} (must be day)'
+    
+    return 'MDY', 'ambiguous', 'all values ≤ 12 — could be MDY or DMY. Defaulting to MDY (North American).'
+
+
+def date_fence_error(date_str):
+    """Why a transaction may not sit on this date, or '' if it may: on or
+    before the lock date, or past the fiscal ceiling. THE fence for every
+    path that sets a date (v185: the browser's edits and memo lines each
+    carried their own copy, and the edit door had no ceiling at all)."""
+    lock, words = effective_lock()
+    if lock and date_str <= lock:
+        return f"Date {date_str} is on or before the {words}."
+    ceiling = fiscal_ceiling()
+    if ceiling and date_str > ceiling:
+        return (f"Date {date_str} is after the fiscal year end ({ceiling}). "
+                f"Check the date, or open the next year in Options → System Fiscal Year.")
+    return ''
 
 
 def sniff_csv_columns(rows):
@@ -4712,269 +7571,274 @@ def parse_ofx(file_path):
 
     return rows
 
-def import_rows(bank_account_id, rows):
-    """Shared posting loop for CSV and OFX imports.
+class ImportRefused(ValueError):
+    """An import that did not go in, with everything an agent needs to fix it:
+    .problems (rows that cannot post), .likely_duplicates (when the bank does
+    not tie), .difference (cents, display sign), .summary (what WOULD have
+    happened). Still a ValueError, so every existing caller's refusal path
+    catches it."""
+    def __init__(self, message, problems=(), likely_duplicates=(), difference=None,
+                 summary=None):
+        super().__init__(message)
+        self.problems = list(problems)
+        self.likely_duplicates = list(likely_duplicates)
+        self.difference = difference
+        self.summary = dict(summary or {})
 
-    Args:
-        bank_account_id: int — the bank account to post against
-        rows: list of dicts with keys: date, description, amount_cents, reference (optional)
 
-    Returns:
-        dict with: rows_processed, posted, skipped, to_suspense, errors, possible_duplicates
-    """
-    posted = 0
-    skipped = 0
-    suspense = 0
-    errors = []
-    possible_duplicates = []
-    lock = get_meta('lock_date', '')
+def csv_bank_rows(rows_raw, gl=False):
+    """THE CSV reader for the CLI and MCP import doors (they each carried a copy).
 
-    # Pre-scan for possible duplicates: existing transactions on the bank account.
-    # Two detection methods:
-    #   1. FITID (reference) — deterministic for OFX imports. Same FITID = same txn.
-    #   2. Date + amount — soft match for CSV imports (warns but still posts).
-    existing = set()
-    existing_refs = set()
-    fitid_skipped = 0
-    with get_db() as db:
-        for r in db.execute(
-                "SELECT t.date, t.reference, l.amount FROM lines l "
-                "JOIN transactions t ON l.transaction_id = t.id "
-                "WHERE l.account_id = ?", (bank_account_id,)).fetchall():
-            existing.add((r['date'], r['amount']))
-            ref = r['reference']
-            if ref and ref.strip():
-                existing_refs.add(ref.strip())
-
-    for row_num, row in enumerate(rows, start=1):
-        row_date = normalize_date(row['date'])
-        row_desc = row['description']
-        amount_cents = row['amount_cents']
-        reference = row.get('reference', '')
-
-        if not row_desc:
-            errors.append({'row': row_num, 'reason': 'Missing description'})
-            skipped += 1
+    Bank file (gl=False): Date, Description, Amount, or Date, Description,
+    Debit, Credit (debit - credit), or a multi-column bank export
+    (normalize_csv). GL file (gl=True): Date, Description, Amount, CrossAccount.
+    Positive = money INTO the account. Returns (rows, problems, repairs):
+    rows [{'row', 'date', 'description', 'amount_cents'[, 'cross_account']}],
+    problems [{'row', 'reason'}] for lines that cannot be read at all."""
+    rows, problems, repairs = [], [], []
+    if gl:
+        has_header = bool(rows_raw) and any(
+            h.strip().lower() in ('date', 'description', 'amount', 'crossaccount', 'cross_account')
+            for h in rows_raw[0])
+        data_rows = rows_raw[1:] if has_header else rows_raw
+    else:
+        has_header, data_rows, repairs = normalize_csv(rows_raw)
+    for row_num, row in enumerate(data_rows, start=2 if has_header else 1):
+        need = 4 if gl else 3
+        if len(row) < need:
+            problems.append({'row': row_num, 'reason': f"Need {need} columns, got {len(row)}"})
             continue
-
-        if not row_date:
-            errors.append({'row': row_num, 'reason': f"Bad date '{row['date']}'"})
-            skipped += 1
+        desc = str(row[1]).strip()
+        if not desc:
+            problems.append({'row': row_num, 'reason': 'Missing description'})
             continue
-
-        if lock and row_date <= lock:
-            errors.append({'row': row_num, 'reason': f'Before lock date {lock}'})
-            skipped += 1
+        try:
+            if not gl and len(row) >= 4 and (str(row[2]).strip() or str(row[3]).strip()):
+                dr = parse_amount(row[2]) if str(row[2]).strip() else 0
+                cr = parse_amount(row[3]) if str(row[3]).strip() else 0
+                amount = dr - cr
+            else:
+                amount = parse_amount(row[2])
+        except ValueError:
+            shown = '/'.join(str(x).strip() for x in row[2:4 if not gl else 3])
+            problems.append({'row': row_num, 'reason': f"Bad amount '{shown}'"})
             continue
-
-        ceiling = fiscal_ceiling()
-        if ceiling and row_date > ceiling:
-            errors.append({'row': row_num, 'reason': f'After fiscal year end {ceiling}'})
-            skipped += 1
-            continue
-
-        if amount_cents == 0:
-            errors.append({'row': row_num, 'reason': 'Zero amount'})
-            skipped += 1
-            continue
-
-        # FITID duplicate detection: if reference matches an existing transaction, skip entirely.
-        # FITID is a unique bank-assigned ID — same FITID = guaranteed duplicate.
-        if reference and reference.strip() and reference.strip() in existing_refs:
-            fitid_skipped += 1
-            skipped += 1
-            continue
-
-        # Soft duplicate detection: check if this date+amount already exists on the bank account
-        if (row_date, amount_cents) in existing:
-            possible_duplicates.append({
-                'row': row_num, 'date': row_date,
-                'amount': amount_cents, 'description': row_desc[:60]})
-
-        matched_acct, tax_code, tax_info = apply_rules(row_desc, amount_cents)
-
-        target_acct = get_account_by_name(matched_acct)
-        if not target_acct:
-            # A rule pointing at a dead account must not DROP the row — land it
-            # in suspense (money always arrives; a human clears it), and say why.
-            susp = get_account_by_name('EX.SUSP')
-            if not susp:
-                errors.append({'row': row_num, 'reason': f"Account '{matched_acct}' not found and no EX.SUSP to fall back to"})
-                skipped += 1
+        r = {'row': row_num, 'date': str(row[0]).strip(), 'description': desc,
+             'amount_cents': amount}
+        if gl:
+            r['cross_account'] = str(row[3]).strip()
+            if not r['cross_account']:
+                problems.append({'row': row_num, 'reason': 'Missing cross-account'})
                 continue
-            errors.append({'row': row_num, 'reason': f"Rule account '{matched_acct}' not found — posted to EX.SUSP instead"})
-            target_acct = susp
-            matched_acct = 'EX.SUSP'
-            tax_info = None
-
-        if matched_acct == 'EX.SUSP':
-            suspense += 1
-
-        try:
-            if tax_info and tax_info.get('tax'):
-                tax_acct = get_account_by_name(tax_info['tax_acct'])
-                if not tax_acct:
-                    add_simple_transaction(
-                        row_date, reference, row_desc,
-                        target_acct['id'] if amount_cents < 0 else bank_account_id,
-                        bank_account_id if amount_cents < 0 else target_acct['id'],
-                        abs(amount_cents))
-                else:
-                    net = tax_info['net']
-                    tax = tax_info['tax']
-                    if amount_cents < 0:
-                        txn_lines = [
-                            (target_acct['id'], net, row_desc),
-                            (tax_acct['id'], tax, f"{tax_code} on {row_desc[:30]}"),
-                            (bank_account_id, -(net + tax), row_desc),
-                        ]
-                    else:
-                        txn_lines = [
-                            (bank_account_id, net + tax, row_desc),
-                            (target_acct['id'], -net, row_desc),
-                            (tax_acct['id'], -tax, f"{tax_code} on {row_desc[:30]}"),
-                        ]
-                    add_transaction(row_date, reference, row_desc, txn_lines)
-            else:
-                if amount_cents < 0:
-                    add_simple_transaction(
-                        row_date, reference, row_desc,
-                        target_acct['id'], bank_account_id, abs(amount_cents))
-                else:
-                    add_simple_transaction(
-                        row_date, reference, row_desc,
-                        bank_account_id, target_acct['id'], abs(amount_cents))
-            posted += 1
-            # Track for within-batch duplicate detection
-            existing.add((row_date, amount_cents))
-            if reference and reference.strip():
-                existing_refs.add(reference.strip())
-        except ValueError as e:
-            errors.append({'row': row_num, 'reason': str(e)})
-            skipped += 1
-
-    result = {
-        'rows_processed': len(rows),
-        'posted': posted,
-        'skipped': skipped,
-        'fitid_skipped': fitid_skipped,
-        'to_suspense': suspense,
-        'errors': errors[:20] if errors else [],
-        'possible_duplicates': possible_duplicates[:20] if possible_duplicates else [],
-    }
-    return result
+        rows.append(r)
+    return rows, problems, repairs
 
 
-def import_gl_rows(bank_account_id, rows):
-    """Posting loop for pre-categorized general ledger imports.
+def _dup_key(date_str, amount, desc):
+    return (date_str, amount, ' '.join(str(desc or '').upper().split()))
 
-    Like import_rows but each row specifies its cross-account directly —
-    no rule matching, no suspense routing. Used when importing from another
-    accounting system (a legacy GL, QuickBooks GL, Sage, etc.) where cross-accounts
-    are already known.
 
-    Args:
-        bank_account_id: int — the primary account for these rows
-        rows: list of dicts with keys: date, description, amount_cents, cross_account
+def plan_import(account_id, rows):
+    """Work out, WITHOUT posting, what a bank/GL file would post and every
+    reason it cannot. Rows: [{'date', 'description', 'amount_cents'[,
+    'reference'][, 'cross_account'][, 'row']}]. With 'cross_account' the row is
+    pre-categorised (a GL file); without, the import rules decide and an
+    unmatched row goes to suspense.
 
-    Returns:
-        dict with: rows_processed, posted, skipped, errors, possible_duplicates
-    """
-    posted = 0
-    skipped = 0
-    errors = []
-    possible_duplicates = []
-    lock = get_meta('lock_date', '')
-
-    # Pre-scan for duplicates on the primary account
-    existing = set()
+    Not problems (the row is simply not a new bank transaction): a zero amount,
+    and a bank id (OFX FITID / reference) already in the books or repeated in
+    the file. Everything else that stops a row is a problem, and ONE problem
+    refuses the whole file (import_bank_rows)."""
+    acct = get_account(account_id)
+    if not acct:
+        raise ValueError(f"Account not found: id {account_id}")
+    lock, _words = effective_lock()
+    ceiling = fiscal_ceiling()
+    from collections import Counter
+    on_books, refs = Counter(), set()
     with get_db() as db:
-        for r in db.execute(
-                "SELECT t.date, l.amount FROM lines l "
-                "JOIN transactions t ON l.transaction_id = t.id "
-                "WHERE l.account_id = ?", (bank_account_id,)).fetchall():
-            existing.add((r['date'], r['amount']))
-
-    for row_num, row in enumerate(rows, start=1):
-        row_date = normalize_date(row['date'])
-        row_desc = row['description']
-        amount_cents = row['amount_cents']
-        cross_account = row['cross_account']
-
-        if not row_desc:
-            errors.append({'row': row_num, 'reason': 'Missing description'})
-            skipped += 1
+        for r in db.execute("SELECT t.date, t.reference, t.description, l.amount FROM lines l "
+                            "JOIN transactions t ON l.transaction_id = t.id "
+                            "WHERE l.account_id = ?", (account_id,)):
+            on_books[_dup_key(r['date'], r['amount'], r['description'])] += 1
+            if r['reference'] and r['reference'].strip():
+                refs.add(r['reference'].strip())
+    in_file = Counter()
+    susp = get_account_by_name('EX.SUSP')
+    out = {'txns': [], 'problems': [], 'notes': [], 'likely_duplicates': [],
+           'to_suspense': 0, 'fitid_skipped': 0, 'zero_skipped': 0, 'rows_read': len(rows),
+           'date_from': '', 'date_to': '', 'net_cents': 0}
+    fmt = detect_date_format([r.get('date', '') for r in rows])[0]
+    for i, row in enumerate(rows, start=1):
+        rn = row.get('row', i)
+        date_str = normalize_date(row.get('date', ''), fmt)
+        desc = str(row.get('description') or '').strip()
+        amt = row.get('amount_cents', 0)
+        ref = str(row.get('reference') or '').strip()
+        if not desc:
+            out['problems'].append({'row': rn, 'reason': 'Missing description'}); continue
+        if not date_str:
+            out['problems'].append({'row': rn, 'reason': f"Bad date '{row.get('date', '')}'"}); continue
+        if lock and date_str <= lock:
+            out['problems'].append({'row': rn, 'reason': f'Before lock date {lock}'}); continue
+        if ceiling and date_str > ceiling:
+            out['problems'].append({'row': rn, 'reason': f'After fiscal year end {ceiling}'}); continue
+        if not amt:
+            out['zero_skipped'] += 1; continue
+        if ref and ref in refs:
+            out['fitid_skipped'] += 1; continue
+        key = _dup_key(date_str, amt, desc)
+        if on_books[key]:
+            on_books[key] -= 1
+            out['likely_duplicates'].append({'row': rn, 'date': date_str, 'amount_cents': amt,
+                                             'description': desc, 'why': 'already in the books'})
+        elif in_file[key]:
+            out['likely_duplicates'].append({'row': rn, 'date': date_str, 'amount_cents': amt,
+                                             'description': desc, 'why': 'repeated in this file'})
+        in_file[key] += 1
+        if 'cross_account' in row:
+            target = get_account_by_name(row['cross_account'])
+            if not target:
+                out['problems'].append({'row': rn, 'reason': f"Cross-account '{row['cross_account']}' not found"})
+                continue
+            tax_info = None
+        else:
+            matched, tax_code, tax_info = apply_rules(desc, amt)
+            target = get_account_by_name(matched)
+            if not target:
+                # A rule pointing at a dead account must not DROP the row: it
+                # lands in suspense, visibly (money always arrives; a human
+                # clears it). Said in the notes, counted as suspense.
+                if not susp:
+                    out['problems'].append({'row': rn, 'reason': f"Rule account '{matched}' not found and no EX.SUSP to fall back to"})
+                    continue
+                out['notes'].append({'row': rn, 'reason': f"Rule account '{matched}' not found — posted to EX.SUSP instead"})
+                target, tax_info = susp, None
+            if susp and target['id'] == susp['id']:
+                out['to_suspense'] += 1
+        if target['account_type'] == 'total':
+            out['problems'].append({'row': rn, 'reason': f"{target['name']} is a total account; a row cannot post to it"})
             continue
-
-        if not row_date:
-            errors.append({'row': row_num, 'reason': f"Bad date '{row['date']}'"})
-            skipped += 1
-            continue
-
-        if lock and row_date <= lock:
-            errors.append({'row': row_num, 'reason': f'Before lock date {lock}'})
-            skipped += 1
-            continue
-
-        ceiling = fiscal_ceiling()
-        if ceiling and row_date > ceiling:
-            errors.append({'row': row_num, 'reason': f'After fiscal year end {ceiling}'})
-            skipped += 1
-            continue
-
-        if amount_cents == 0:
-            errors.append({'row': row_num, 'reason': 'Zero amount'})
-            skipped += 1
-            continue
-
-        if not cross_account:
-            errors.append({'row': row_num, 'reason': 'Missing cross-account'})
-            skipped += 1
-            continue
-
-        target_acct = get_account_by_name(cross_account)
-        if not target_acct:
-            errors.append({'row': row_num, 'reason': f"Cross-account '{cross_account}' not found"})
-            skipped += 1
-            continue
-
-        # Soft duplicate detection
-        if (row_date, amount_cents) in existing:
-            possible_duplicates.append({
-                'row': row_num, 'date': row_date,
-                'amount': amount_cents, 'description': row_desc[:60]})
-
-        try:
-            if amount_cents < 0:
-                add_simple_transaction(
-                    row_date, '', row_desc,
-                    target_acct['id'], bank_account_id, abs(amount_cents))
+        if tax_info and tax_info.get('tax'):
+            tax_acct = get_account_by_name(tax_info['tax_acct'])
+            if not tax_acct:
+                # v183: this used to post the GROSS to the expense, GST split
+                # silently dropped. A broken tax code stops the file instead.
+                out['problems'].append({'row': rn, 'reason': f"Tax code {tax_code} posts to "
+                                        f"'{tax_info['tax_acct']}', which is not in the chart"})
+                continue
+            net, tax = tax_info['net'], tax_info['tax']
+            if amt < 0:
+                lines = [(target['id'], net, desc), (tax_acct['id'], tax, f"{tax_code} on {desc[:30]}"),
+                         (account_id, -(net + tax), desc)]
             else:
-                add_simple_transaction(
-                    row_date, '', row_desc,
-                    bank_account_id, target_acct['id'], abs(amount_cents))
-            posted += 1
-            existing.add((row_date, amount_cents))
-        except ValueError as e:
-            errors.append({'row': row_num, 'reason': str(e)})
-            skipped += 1
+                lines = [(account_id, net + tax, desc), (target['id'], -net, desc),
+                         (tax_acct['id'], -tax, f"{tax_code} on {desc[:30]}")]
+        elif amt < 0:
+            lines = [(target['id'], -amt, desc), (account_id, amt, desc)]
+        else:
+            lines = [(account_id, amt, desc), (target['id'], -amt, desc)]
+        out['txns'].append((date_str, ref, desc, lines))
+        out['net_cents'] += amt
+        if ref:
+            refs.add(ref)
+        out['date_from'] = min(out['date_from'] or date_str, date_str)
+        out['date_to'] = max(out['date_to'], date_str)
+    return out
 
-    result = {
-        'rows_processed': len(rows),
-        'posted': posted,
-        'skipped': skipped,
-        'errors': errors[:20] if errors else [],
-        'possible_duplicates': possible_duplicates[:20] if possible_duplicates else [],
-    }
-    return result
+
+class _DryRun(Exception):
+    pass
+
+
+def import_bank_rows(account_id, rows, expect=None, as_of=None, dry_run=False,
+                     problems=(), prefix='imp'):
+    """THE import door for the CLI and MCP (v183). All or nothing:
+
+      1. plan_import works out every row first. ONE problem (bad date, locked
+         or past year-end, missing account, broken tax code) refuses the whole
+         file: ImportRefused naming every problem row, NOTHING posted.
+      2. Every transaction posts as ONE database transaction, tagged as one
+         batch (list_import_batches / delete_import_batch undo it whole).
+      3. expect (cents, the statement's closing balance as the statement shows
+         it: positive = the account's normal side, so money in the bank, or a
+         card balance owing) is checked INSIDE that transaction, as at `as_of`
+         (default: the file's last date). No tie = rolled back, ImportRefused
+         with the difference and the rows that look like duplicates. The bank
+         tie is the gate: duplicates show up as a bank that
+         does not tie, so no duplicate rule can refuse a real pair of
+         identical coffees.
+      4. dry_run: all of the above, then rolled back. The summary says what
+         would have happened, including whether it ties.
+
+    problems: rows a caller could not even read (csv_bank_rows) — they refuse
+    the file the same way. Returns the summary dict."""
+    acct = get_account(account_id)
+    plan = plan_import(account_id, rows)
+    bad = list(problems) + plan['problems']
+    sign = 1 if acct['normal_balance'] == 'D' else -1
+    summary = {'account': acct['name'], 'rows_read': plan['rows_read'] + len(problems),
+               'posted': 0, 'batch': None, 'to_suspense': plan['to_suspense'],
+               'fitid_skipped': plan['fitid_skipped'], 'zero_skipped': plan['zero_skipped'],
+               'notes': plan['notes'], 'date_from': plan['date_from'], 'date_to': plan['date_to'],
+               'dry_run': bool(dry_run), 'expected': expect, 'tied': None,
+               'possible_duplicates': plan['likely_duplicates']}
+    if bad:
+        bad.sort(key=lambda p: p['row'])
+        raise ImportRefused(
+            f"{len(bad)} of {summary['rows_read']} row(s) cannot go in, so NOTHING was "
+            f"posted: " + '; '.join(f"row {p['row']}: {p['reason']}" for p in bad[:8])
+            + (f"; ... and {len(bad) - 8} more" if len(bad) > 8 else ''),
+            problems=bad, summary=summary)
+    if not plan['txns']:
+        raise ImportRefused(
+            f"Nothing new in this file ({summary['rows_read']} row(s): "
+            f"{plan['fitid_skipped']} already in the books by bank id, "
+            f"{plan['zero_skipped']} zero). Nothing was posted.", summary=summary)
+    as_of = normalize_date(as_of) if as_of else plan['date_to']
+    summary['as_of'] = as_of
+    try:
+        with get_db() as db:
+            batch, ids = _post_batch_db(db, plan['txns'], prefix)
+            raw = db.execute("SELECT COALESCE(SUM(l.amount), 0) FROM lines l "
+                             "JOIN transactions t ON t.id = l.transaction_id "
+                             "WHERE l.account_id = ? AND t.date <= ?",
+                             (account_id, as_of)).fetchone()[0]
+            summary.update(batch=batch, posted=len(ids), balance=raw * sign)
+            if expect is not None:
+                summary['tied'] = raw * sign == expect
+                if not summary['tied']:
+                    diff = raw * sign - expect
+                    likely = plan['likely_duplicates']
+                    exact = bool(likely) and sum(d['amount_cents'] for d in likely) * sign == diff
+                    summary.update(batch=None, posted=0)
+                    raise ImportRefused(
+                        f"The bank does not tie, so NOTHING was posted. {acct['name']} at "
+                        f"{as_of} would be {fmt_amount_plain(raw * sign)}; the statement "
+                        f"says {fmt_amount_plain(expect)}; off by {fmt_amount_plain(diff)}."
+                        + (f" {len(likely)} row(s) match a transaction already in the books "
+                           f"or earlier in this file (same date, description and amount)"
+                           + (", and together they are EXACTLY the difference" if exact else '')
+                           + ": " + '; '.join(f"row {d['row']} {d['date']} "
+                                              f"{fmt_amount_plain(d['amount_cents'])} {d['description'][:40]}"
+                                              for d in likely[:8])
+                           + ". If they are duplicates, take them out of the file and run it again."
+                           if likely else
+                           " No row matches anything already in the books: check the file "
+                           "covers the whole statement, and the closing balance and date."),
+                        likely_duplicates=likely, difference=diff, summary=summary)
+            if dry_run:
+                raise _DryRun()
+    except _DryRun:
+        summary['batch'] = None              # rolled back: nothing was posted
+    return summary
 
 
 # ─── Report Chain Validation ──────────────────────────────────────
 # ─── Check Books: one question, one answer ─────────────────────────
-# LAP made correctness VISIBLE — the GL-PROOF line sat permanently on the report
-# showing 0.00, and the LAP file check verified it before you worked in it. GridTRX
-# had both halves (the PROOF chip, quick_check at open) and no way to ASK. This
-# is the ask: everything that can be wrong with a set of books, or outstanding
+# Correctness should be visible and checkable in one call: the PROOF chip
+# verifies balance continuously, quick_check checks SQLite integrity on open,
+# and check_books audits everything that can be wrong or outstanding.
 # in them, answered in one call for a person or an agent.
 #
 # Three states, and the difference matters:
@@ -4983,6 +7847,24 @@ def import_gl_rows(bank_account_id, rows):
 #   ok         nothing to say.
 CHECK_ERROR, CHECK_ATTENTION, CHECK_OK = 'error', 'attention', 'ok'
 
+
+SUSPENSE_WORDS = ('SUSPENSE', 'UNCATEGORI', 'UNCLASSIFIED', 'UNIDENTIFIED',
+                  'ASK MY ACCOUNTANT')
+
+def suspense_accounts():
+    """Every posting account that is a suspense account: EX.SUSP, plus any whose
+    NAME or DESCRIPTION says so (a converted book brings its own). One list —
+    check_books and anything gating on "suspense zero" read it here."""
+    out = []
+    for a in get_accounts():
+        if a['account_type'] != 'posting':
+            continue
+        name = (a['name'] or '').upper()
+        text = name + ' ' + (a['description'] or '').upper()
+        if name == 'EX.SUSP' or '.SUSP' in name or name.startswith('SUSP') \
+                or any(w in text for w in SUSPENSE_WORDS):
+            out.append(a)
+    return out
 
 def check_books():
     """Everything that can be wrong with these books, or waiting in them.
@@ -4996,10 +7878,19 @@ def check_books():
 
     # 1. The file itself. Everything below is meaningless if this fails.
     try:
+        # v182: integrity_check, not quick_check. quick_check skips index
+        # contents, so a book with torn index pages passed it while queries
+        # through that index returned wrong rows (the outside review). The
+        # full check is the one that would see it; open keeps the fast one.
         with get_db() as db:
-            integrity = db.execute('PRAGMA quick_check').fetchone()[0]
+            rows = [r[0] for r in db.execute('PRAGMA integrity_check').fetchall()]
+            fks = db.execute('PRAGMA foreign_key_check').fetchall()
+        integrity = 'ok' if rows == ['ok'] and not fks else '; '.join(
+            [r for r in rows if r != 'ok'][:5]
+            + ([f'{len(fks)} row(s) point at a record that is not there '
+                f'(first: {fks[0][0]} row {fks[0][1]} -> {fks[0][2]})'] if fks else []))
         add('File integrity', CHECK_OK if integrity == 'ok' else CHECK_ERROR,
-            'sqlite quick_check: ok' if integrity == 'ok' else str(integrity))
+            'sqlite integrity_check: ok' if integrity == 'ok' else str(integrity))
     except Exception as e:
         add('File integrity', CHECK_ERROR, str(e))
 
@@ -5019,6 +7910,19 @@ def check_books():
                       f"{fmt_amount_plain(r['off'])}" for r in unbal))
     else:
         add('Every transaction balances', CHECK_OK, f'{txns} transactions')
+
+    # v182: whatever the posting door refuses, the checkup must be able to SEE.
+    # A line on a total account is counted twice (once on the line, once in
+    # the total built from the lines under it); the outside review put one
+    # there through a browser path and check_books still said sound.
+    with get_db() as db:
+        on_tot = db.execute("""SELECT a.name, COUNT(*) AS n, MIN(l.transaction_id) AS first
+                               FROM lines l JOIN accounts a ON a.id = l.account_id
+                               WHERE a.account_type = 'total'
+                               GROUP BY a.id ORDER BY a.name LIMIT 10""").fetchall()
+    add('No postings on totals', CHECK_ERROR if on_tot else CHECK_OK,
+        '; '.join(f"{r['name']}: {r['n']} line(s), first in #{r['first']}" for r in on_tot)
+        if on_tot else 'no line sits on a total account')
 
     # 2b. Did opening this file REPAIR it? A silent repair to retained earnings
     #     is exactly the thing that must not be silent.
@@ -5056,15 +7960,95 @@ def check_books():
 
     # 4. Suspense — the whole point of the import pipeline is that nothing is
     #    guessed; what it could not place is sitting here waiting for a human.
-    susp = get_account_by_name('EX.SUSP')
-    if susp:
-        bal = get_account_balance(susp['id'])
-        with get_db() as db:
-            n = db.execute('SELECT COUNT(*) FROM lines WHERE account_id=?',
-                           (susp['id'],)).fetchone()[0]
-        add('Suspense cleared', CHECK_OK if bal == 0 else CHECK_ATTENTION,
-            'nothing parked' if bal == 0
-            else f'{fmt_amount_plain(bal)} across {n} lines still to classify')
+    #    EVERY suspense account, not just EX.SUSP. A converted book may keep
+    #    its old suspense ("Suspense/Uncategorized", QBO's "Ask My Accountant")
+    #    and a balance parked there must never report green.
+    #    Money in suspense never reports ok.
+    parked = []
+    for a in suspense_accounts():
+        bal = get_account_balance(a['id'])
+        if bal:
+            with get_db() as db:
+                n = db.execute('SELECT COUNT(*) FROM lines WHERE account_id=?',
+                               (a['id'],)).fetchone()[0]
+            parked.append(f"{a['name']} {fmt_amount_plain(bal)} across {n} lines")
+    add('Suspense cleared', CHECK_ATTENTION if parked else CHECK_OK,
+        ('; '.join(parked) + ' still to classify') if parked else 'nothing parked')
+
+    # v188 — pinned balances. Only books that use pins get the line. A pin that
+    # no longer ties is attention, never an error: it is a bookkeeping aid.
+    pins = get_pins()
+    if pins:
+        bad = [p for p in pins if p['status'] != PIN_OK]
+        add('Pinned balances', CHECK_ATTENTION if bad else CHECK_OK,
+            ('; '.join(f"{p['account']} {p['date']} "
+                       + ('line deleted' if p['status'] == PIN_GONE
+                          else f"off {fmt_amount_plain(p['diff'])}")
+                       for p in bad[:5])
+             + (f' (+{len(bad) - 5} more)' if len(bad) > 5 else '')
+             + ' (pins <account> --off)')
+            if bad else f'{len(pins)} pin(s), all tie')
+
+    # v169 — statements print the plain-English name and never the code, so an
+    # account with postings and no name would print an amount with no label.
+    # An unnamed TOTAL is fine: a number under a rule is a subtotal.
+    with get_db() as db:
+        unnamed = [r['name'] for r in db.execute("""
+            SELECT DISTINCT a.name FROM report_items ri
+            JOIN accounts a ON a.id = ri.account_id
+            WHERE ri.item_type = 'account' AND a.account_type = 'posting'
+              AND TRIM(COALESCE(a.description,'')) = ''
+              AND TRIM(COALESCE(ri.description,'')) = ''
+              AND EXISTS (SELECT 1 FROM lines l WHERE l.account_id = a.id)
+            ORDER BY a.name""")]
+    add('Statement line names', CHECK_ATTENTION if unnamed else CHECK_OK,
+        (f"{len(unnamed)} account(s) with postings print with no name: "
+         + ', '.join(unnamed) + ' (editaccount to name them)') if unnamed
+        else 'every account with postings has a plain-English name')
+
+    # v170 — GIFI. A code is never forced (posting goes on uncoded), but an
+    # account with money in it and no code drops off the T2 — so the checkup
+    # names it, and the GIFI export refuses until it is coded. Suspense has its
+    # own check above; a clearing account that nets to zero needs no code.
+    susp = {a['name'] for a in suspense_accounts()}
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT a.name, a.account_type, COALESCE(a.gifi_code,'') AS gifi,
+                   (SELECT COALESCE(SUM(amount),0) FROM lines WHERE account_id=a.id) AS bal
+            FROM accounts a ORDER BY a.name""").fetchall()
+    uncoded = [r['name'] for r in rows if r['account_type'] == 'posting'
+               and not r['gifi'].strip() and r['bal'] and r['name'] not in susp]
+    badcode = [f"{r['name']} {r['gifi']}" for r in rows if r['gifi'].strip()
+               and r['account_type'] == 'posting' and r['bal']
+               and (r['gifi'] not in GIFI_CODES or r['gifi'] in _gifi.TOTALS)]
+    if uncoded or badcode:
+        parts = []
+        if uncoded:
+            parts.append(f"{len(uncoded)} account(s) with a balance have no GIFI code: "
+                         + ', '.join(uncoded))
+        if badcode:
+            parts.append(f"{len(badcode)} code(s) the T2 cannot use (not an item on "
+                         f"the CRA list, or a CRA total): " + ', '.join(badcode))
+        add('GIFI coded', CHECK_ATTENTION, '; '.join(parts) + ' (gifi <account> <code>)')
+    else:
+        add('GIFI coded', CHECK_OK, 'every account with a balance carries a usable GIFI code')
+
+    # v171 — intercompany. A linked due to (from) must agree with the related
+    # company's books, equal and opposite. A difference is attention, not an
+    # error: a transfer in transit is a reconciling item, like a bank rec.
+    for r in interco_reconcile():
+        label = f"Intercompany {r['account']}"
+        if r['error']:
+            add(label, CHECK_ATTENTION, f"cannot check against {r['book']}: {r['error']}")
+        elif r['agrees']:
+            add(label, CHECK_OK, f"agrees with {r['their_account']} in {r['company']} "
+                                 f"({fmt_amount_plain(r['our_balance'])})")
+        else:
+            add(label, CHECK_ATTENTION,
+                f"differs from {r['their_account']} in {r['company']} by "
+                f"{fmt_amount_plain(r['difference'])}: {len(r['unmatched_ours'])} of our "
+                f"entries and {len(r['unmatched_theirs'])} of theirs unmatched "
+                f"(interco {r['account']})")
 
     # 5. The posting window. Rows outside it are how a year quietly goes wrong.
     ceiling = fiscal_ceiling()
@@ -5079,6 +8063,21 @@ def check_books():
             inside = db.execute('SELECT COUNT(*) FROM transactions WHERE date <= ?',
                                 (lock,)).fetchone()[0]
         add('Locked period', CHECK_OK, f'{inside} transaction(s) locked on or before {lock}')
+    # v168 — a locked period that was reopened is never quiet: say when, and
+    # whether anything in it changed while it was open.
+    for r in reopened_periods():
+        if r['accepted']:
+            what = (f"changed, accepted {r['accepted_at']}: {r['accepted_note']}; "
+                    + (f"entries dated after {r['to_date'] or 'the start'} through {r['from_date']} "
+                       f"CHANGED since the acceptance ({r['accepted_count']} then, "
+                       f"{r['txn_count_now']} now)" if r['changed'] else "unchanged since"))
+        else:
+            what = (f"entries dated after {r['to_date'] or 'the start'} through {r['from_date']} "
+                    f"CHANGED since ({r['txn_count']} then, {r['txn_count_now']} now)"
+                    if r['changed'] else "nothing in that window has changed since")
+        add('Locked period reopened', CHECK_ATTENTION if r['changed'] else CHECK_OK,
+            f"lock moved back from {r['from_date']} to {r['to_date'] or '(none)'} on "
+            f"{r['at']}{' via ' + r['via'] if r['via'] else ''}; {what}")
 
     # 6. Opening balances — new books with nothing brought forward.
     st = openings_state()
@@ -5089,7 +8088,7 @@ def check_books():
          'declined': 'client starts at zero (declined)',
          'later': 'has activity, no conversion on file'}.get(st.get('status'), str(st.get('status'))))
 
-    # 7. Reconciliation continuity (LAP rule). An item dated inside a period
+    # 7. Reconciliation continuity. An item dated inside a period
     #    you already reconciled, still open, was missed — the statement and the
     #    ledger have quietly stopped agreeing.
     with get_db() as db:
@@ -5194,7 +8193,7 @@ def validate_report_chain():
                 all_acct_names.add(target)
 
     # 3. Check IS net-income chain reaches the perpetual RE on the BS.
-    #    LAP-style model: NI/DIVPAID and the single opening account RE.OB total
+    #    Perpetual model: NI/DIVPAID and the single opening account RE.OB total
     #    straight into RE; RE.OPEN/RE.CLOSE are computed display-only lines.
     bs_report = find_report_by_name('BS')
     is_report = find_report_by_name('IS')
@@ -5369,25 +8368,47 @@ def validate_report_chain():
     return issues
 
 
-# ─── Export to write-up (Willy) ────────────────────────────────────
-# The handoff to the working-paper program: ONE JSON-ready dict, frozen-
-# snapshot discipline — Willy imports it and never reaches back into these
-# books. Contents follow the operator's spec (2026-08-26): TWO full years
-# itemized (CY + PY, so the agent compares this year's postings against last
-# year's) + FIVE fiscal years of per-account comparatives (materiality /
-# comparative testing) + the chart + the statement layouts + the check_books
-# verdict Willy's front-door gate reads. Nothing is silently excluded: the
-# meta block counts what fell outside the itemized window.
+# ─── Export to write-up / working-paper handoff ────────────────────
+# The handoff to a working-paper program: ONE JSON-ready dict, frozen-
+# snapshot discipline — downstream tools import it and never reach back into
+# these books. Contents: TWO full years itemized (CY + PY, so an agent or
+# reviewer can compare this year's postings against last year's) + FIVE fiscal
+# years of per-account comparatives + the chart + the statement layouts + the
+# check_books verdict. Nothing is silently excluded: the meta block counts
+# what fell outside the itemized window.
 
-def export_writeup():
+def export_writeup(as_at=None):
     """Build the write-up handoff payload. Raises if no fiscal year is set —
-    the export is anchored to the book's own year, never wall-clock."""
-    anchor = fiscal_anchor()
-    if not anchor:
+    the export is anchored to the book's own year, never wall-clock.
+
+    as_at: 'YYYY-MM-DD', one of the book's own year
+    ends on or before its working year end. The export is then anchored on the
+    fiscal year ending that day: window, before/after counts, five
+    comparatives and every printed CY/PY figure follow from it. READ-ONLY: no
+    meta, lock, ceiling or audit row is touched, so a perpetual book never has
+    to be rolled back or cut to read an earlier year."""
+    working = fiscal_anchor()
+    if not working:
         raise ValueError(
             "Set the fiscal year first (Settings) — the write-up export is "
             "anchored to the book's working year-end.")
     m, d = _fye_md()
+    anchor = working
+    if as_at:
+        try:
+            asked = date.fromisoformat(str(as_at).strip())
+        except ValueError:
+            raise ValueError(f"--as-at must be a date, YYYY-MM-DD; got '{as_at}'.")
+        if asked != year_end_on(asked.year, m, d):
+            raise ValueError(
+                f"{asked.isoformat()} is not one of this book's year ends "
+                f"(they fall on {m:02d}-{d:02d}); try "
+                f"{year_end_on(asked.year, m, d).isoformat()}.")
+        if asked.isoformat() > working['cy_end']:
+            raise ValueError(
+                f"{asked.isoformat()} is after the book's working year end "
+                f"{working['cy_end']}. --as-at reads an earlier year end only.")
+        anchor = fiscal_anchor_for(asked.year)
     fy = anchor['fy']
     company = get_meta('company_name', 'My Books')
 
@@ -5398,7 +8419,12 @@ def export_writeup():
             'normal_balance': a['normal_balance'],
             'account_type': a['account_type'],
             'account_number': a['account_number'] or '',
+            # Both classifications travel: the letter picks the working
+            # paper, the GIFI code files the T2. The book owns the chart.
             'leadsheet': (a['leadsheet'] if 'leadsheet' in a.keys() else '') or '',
+            'gifi_code': (a['gifi_code'] if 'gifi_code' in a.keys() else '') or '',
+            # v171: the other half of an asset/liability pair ('' if none).
+            'gifi_code_else': (a['gifi_code_else'] if 'gifi_code_else' in a.keys() else '') or '',
             'computed': a['computed'] if 'computed' in a.keys() else '',
             'system': a['system'] if 'system' in a.keys() else 0,
         } for a in db.execute(
@@ -5440,7 +8466,7 @@ def export_writeup():
 
         # Five fiscal years of comparatives: per-account balance AT each
         # year-end (the BS view) and activity WITHIN each year (the IS view).
-        # Willy derives whatever it wants from the pair; nothing else needed.
+        # Downstream working-paper tools derive whatever they need from the pair.
         comparatives = []
         for k in range(5):
             y = fy - k
@@ -5460,10 +8486,34 @@ def export_writeup():
             comparatives.append({'fiscal_year': y, 'year_end': ye,
                                  'balances': bal, 'activity': act})
 
-        # Statement layouts: every report, rows in position order.
+        # Statement layouts: every report, rows in position order — AND THE
+        # FIGURE EACH ROW PRINTS. The write-up file freezes the unadjusted
+        # column off the client's own statement and works against figures that
+        # cannot move underneath it; without them the reader has no choice but
+        # to re-derive, and a re-derivation gets the presentation wrong the
+        # moment a contra is involved: accumulated amortisation prints positive
+        # while net capital assets SUBTRACTS it, so summing the printed members
+        # gives 12,419.81 where this report says 10,679.81. The chain already
+        # knows. Send what it knows.
+        stmt_of = statement_type_map()
         reports = []
         for rep in db.execute(
                 "SELECT * FROM reports ORDER BY sort_order, id").fetchall():
+            raw_items = db.execute(
+                "SELECT * FROM report_items WHERE report_id=? ORDER BY position",
+                (rep['id'],)).fetchall()
+            # How the report is dated is a property of what it CARRIES: a
+            # report of balance-sheet accounts states a balance at a date, one
+            # of income-statement accounts states a period's activity.
+            kinds = [stmt_of.get(acct_name.get(ri['account_id'], ''), '')
+                     for ri in raw_items if ri['account_id']]
+            flows = kinds.count('IS') > kinds.count('BS')
+            cy = compute_report_column(
+                rep['id'], anchor['cy_start'] if flows else None, anchor['cy_end'])
+            py = compute_report_column(
+                rep['id'], anchor['py_start'] if flows else None, anchor['py_end'])
+            printed = {it['id']: v for it, v in cy}
+            printed_py = {it['id']: v for it, v in py}
             items = [{
                 'type': ri['item_type'],
                 'description': ri['description'] or '',
@@ -5474,11 +8524,12 @@ def export_writeup():
                 'total_tos': [ri[f'total_to_{i}'] or ''
                               for i in range(1, 7)
                               if (f'total_to_{i}' in ri.keys())],
-            } for ri in db.execute(
-                "SELECT * FROM report_items WHERE report_id=? ORDER BY position",
-                (rep['id'],)).fetchall()]
+                'printed': printed.get(ri['id']),
+                'printed_py': printed_py.get(ri['id']),
+            } for ri in raw_items]
             reports.append({'name': rep['name'],
                             'description': rep['description'] or '',
+                            'dated': 'period' if flows else 'as_at',
                             'items': items})
 
     return {
@@ -5489,6 +8540,11 @@ def export_writeup():
             'company_name': company,
             'fiscal_year': fy,
             'fiscal_year_end': get_meta('fiscal_year_end', '') or '12-31',
+            # v195: which year was exported vs the year the book is working.
+            # as_at is '' on a plain export. lock_date stays the book's REAL
+            # lock: an as-at export reads, it never pretends a lock moved.
+            'as_at': anchor['cy_end'] if as_at else '',
+            'working_fiscal_year': working['fy'],
             'lock_date': get_meta('lock_date', ''),
             'cy_start': anchor['cy_start'], 'cy_end': anchor['cy_end'],
             'py_start': anchor['py_start'], 'py_end': anchor['py_end'],
@@ -5544,8 +8600,8 @@ def client_folder_name(legal_name, fiscal_year):
     The operator keys the legal name and the fiscal year; the folder name is
     DERIVED — never typed. Letters and digits only (spaces and punctuation are
     trouble on Linux and in shells); 'gx' marks the folder as a GridTRX
-    client. 'Meridian Cabinets Ltd' + 2026 ->
-    'MeridianCabinetsLtd-2026gx'."""
+    client. 'Acme Holdings Inc' + 2026 ->
+    'AcmeHoldingsInc-2026gx'."""
     compact = _re.sub(r'[^A-Za-z0-9]', '', legal_name or '')
     if not compact:
         raise ValueError('The legal name needs at least one letter or digit.')
@@ -5556,7 +8612,8 @@ def client_folder_name(legal_name, fiscal_year):
 
 
 def create_starter_books(path, company_name='My Company', fiscal_ye='12-31',
-                         business_type='services', working_year=None):
+                         business_type='services', working_year=None,
+                         tax_preset='canada', custom_tax=None):
     init_db(path)
     set_meta('company_name', company_name)
     set_meta('fiscal_year_end', fiscal_ye)
@@ -5584,10 +8641,17 @@ def create_starter_books(path, company_name='My Company', fiscal_ye='12-31',
     set_meta('fiscal_year', str(fy_end.year))
     set_meta('fy_ceiling_mode', 'cy')
 
-    bs = add_report('BS', 'Balance Sheet', 10)
-    is_ = add_report('IS', 'Income Statement', 20)
-    aje = add_report('AJE', 'Adjusting Journal Entries', 30)
-    trx = add_report('TRX', TRX_REPORT_DESC, 40)
+    # v173: init_db (above) has already made AJE and TRX — their heads are
+    # forced on every open. Adding them again left every new book with an
+    # empty second AJE and TRX. Each report is made ONCE.
+    def report_once(name, desc, order):
+        with get_db() as db:
+            r = db.execute("SELECT id FROM reports WHERE name=? ORDER BY id", (name,)).fetchone()
+        return r['id'] if r else add_report(name, desc, order)
+    bs = report_once('BS', 'Balance Sheet', 10)
+    is_ = report_once('IS', 'Income Statement', 20)
+    aje = report_once('AJE', AJE_REPORT_DESC, 30)
+    trx = report_once('TRX', TRX_REPORT_DESC, 40)
 
     a = {}
     def ac(name, bal, desc, atype='posting'):
@@ -5758,7 +8822,7 @@ def create_starter_books(path, company_name='My Company', fiscal_ye='12-31',
     ii('account','Dividends Paid','DIVPAID',2,'RE.CLOSE')
     ii('separator',sep='single'); ii('total','Retained Earnings - Close','RE.CLOSE',3,'RE'); ii('separator',sep='double')
 
-    # Retained-earnings finalization (LAP model): the opening account RE.OB — which
+    # Retained-earnings finalization (perpetual model): the opening account RE.OB — which
     # totals into RE from the off-statement TRX report — and the computed open:/close:RE
     # display lines are created by migrate_re_computed() at the end of this function,
     # the SINGLE source of truth for the RE structure. No RE.OFS / PY.CONV / PY.CLOSE.
@@ -5785,35 +8849,61 @@ def create_starter_books(path, company_name='My Company', fiscal_ye='12-31',
     for kw, acct, tax, pri, notes in rules:
         save_import_rule(None, kw, acct, tax, pri, notes)
 
-    # Default tax codes for Canada
-    save_tax_code('G5', 'GST 5%', 5.0, 'GST.OUT', 'GST.IN')
-    save_tax_code('H13', 'HST 13% (Ontario)', 13.0, 'GST.OUT', 'GST.IN')
-    save_tax_code('H15', 'HST 15% (Atlantic)', 15.0, 'GST.OUT', 'GST.IN')
+    # Tax codes by preset (default 'canada' keeps backward compatibility)
+    preset = (tax_preset or 'canada').strip().lower()
+    if preset == 'canada':
+        save_tax_code('G5', 'GST 5%', 5.0, 'GST.OUT', 'GST.IN')
+        save_tax_code('H13', 'HST 13% (Ontario)', 13.0, 'GST.OUT', 'GST.IN')
+        save_tax_code('H15', 'HST 15% (Atlantic)', 15.0, 'GST.OUT', 'GST.IN')
     save_tax_code('E', 'Exempt (no tax)', 0, '', '')
+    if custom_tax:
+        taxes = custom_tax if isinstance(custom_tax, list) else [custom_tax]
+        for t in taxes:
+            if not isinstance(t, dict) or not str(t.get('code', '')).strip():
+                continue
+            save_tax_code(
+                t.get('code', ''),
+                t.get('description', '') or f"{t.get('code', '')} {t.get('rate', 0)}%",
+                t.get('rate', 0),
+                collected_account=t.get('account', '') or t.get('collected_account', ''),
+                paid_account=t.get('paid_account', ''),
+                auto_create=True,
+            )
 
-    # Default GIFI mappings for standard accounts
+    # Default GIFI codes for the starter chart (v170), every one checked against
+    # gifi.CODES (RC4088): the exact item, else the block's generic. Before v170
+    # this table filed rent as 9270 Other expenses, amortization as 9275
+    # Delivery, meals as 9284 G&A, office as 8760 Business taxes, equipment as
+    # 1680 Buildings — and coded the RE.OPEN total. Deliberately UNCODED:
+    # EX.SUSP (suspense never reaches a T2), CLR.TSF and TRX.OPEN (they net to
+    # zero; the export refuses them if they ever do not).
     gifi_defaults = {
-        'CASH':     '1000', 'BANK.CHQ':  '1000', 'BANK.SAV': '1000',
-        'AR':       '1060', 'PREPAIDS':  '1480', 'DEP':      '1180',
-        'EQUIP':    '1680', 'FURN':      '1680', 'COMP':     '1680',
-        'EQUIP.DEP':'1740', 'FURN.DEP':  '1740', 'COMP.DEP': '1740',
-        'AP':       '2620', 'AP.CC':     '2620',
-        'FEDTAX':   '2680', 'PROTAX':    '2680',
-        'LOAN':     '3140', 'SH.LOAN':   '2781',
-        'CAPITAL':  '3500', 'RE.OPEN':   '3600', 'DIVPAID':  '3700',
-        'REV':      '8000', 'REV.SVC':   '8000',
-        'EX.ADV':   '8520', 'EX.INS':    '8690', 'EX.SC':    '8715',
-        'EX.OFFICE':'8760', 'EX.FEES':   '8860', 'EX.RENT':  '9270',
-        'EX.SAL':   '9060', 'EX.MEALS':  '9284', 'EX.PHONE': '9220',
-        'EX.TRAVEL':'9200', 'EX.AUTO':   '9270', 'EX.POST':  '8760',
-        'EX.COMP':  '8760', 'EX.AMORT':  '9275', 'EX.INTAX': '9990',
+        'CASH': '1000', 'BANK.CHQ': '1000', 'BANK.SAV': '1000',
+        'AR': '1060', 'HOLDBACK.AR': '1068', 'INVENTORY': '1120', 'WIP': '1125',
+        'PREPAIDS': '1484', 'DEP': '1480',
+        'EQUIP': '1740', 'FURN': '1740', 'COMP': '1774',
+        'EQUIP.DEP': '1741', 'FURN.DEP': '1741', 'COMP.DEP': '1775',
+        'AP': '2620', 'AP.CC': '2620', 'HOLDBACK.AP': '2623',
+        'GST.IN': '2680', 'GST.OUT': '2680', 'GST.PAY': '2680', 'GST.REMIT': '2680',
+        'FEDTAX': '2680', 'PROTAX': '2680',
+        'LOAN': '3140', 'SH.LOAN': '3261',
+        'CAPITAL': '3500', 'RE.OB': '3600', 'DIVPAID': '3700',
+        'REV': '8000', 'REV.SVC': '8000',
+        'CS.PURCH': '8320', 'CS.MAT': '8320', 'CS.LAB': '8340', 'CS.SUB': '8360',
+        'CS.FREIGHT': '8457', 'CS.EQUIP': '8450', 'CS.INVADJ': '8450', 'CS.WIPADJ': '8450',
+        'EX.ADV': '8520', 'EX.MEALS': '8523', 'EX.AMORT': '8670', 'EX.INS': '8690',
+        'EX.LIFE': '8690', 'EX.LTINT': '8714', 'EX.SC': '8715', 'EX.OFFICE': '8810',
+        'EX.POST': '8810', 'EX.FEES': '8860', 'EX.RENT': '8910', 'EX.SAL': '9060',
+        'EX.COMP': '9150', 'EX.TRAVEL': '9200', 'EX.PHONE': '9225', 'EX.AUTO': '9281',
+        'EX.INTAX': '9990',
     }
     with get_db() as db:
         for acct_name, gifi in gifi_defaults.items():
-            db.execute("UPDATE accounts SET gifi_code = ? WHERE name = ?", (gifi, acct_name))
+            db.execute("UPDATE accounts SET gifi_code = ? WHERE name = ? "
+                       "AND account_type = 'posting'", (validate_gifi(gifi), acct_name))
 
-    # The chart above is built in the legacy RE shape; converge it to the canonical
-    # LAP structure (RE.OB + computed open:/close:RE; no RE.OFS / PY.CONV / PY.CLOSE)
+    # The chart above is built in the initial shape; converge it to the canonical
+    # perpetual structure (RE.OB + computed open:/close:RE; no RE.OFS / PY.CONV / PY.CLOSE)
     # so new files are born clean. Both are idempotent.
     migrate_re_computed()
     # Building a file is not REPAIRING one. The migration is what wires a fresh
@@ -5862,6 +8952,8 @@ def setup_detailed_ar():
             sample_ids[name] = ex['id']
         else:
             sample_ids[name] = add_account(name, nb, desc, 'posting')
+            set_gifi(None, '2620', account_id=sample_ids[name])   # v170
+            set_gifi(None, '1060', account_id=sample_ids[name])   # v170
 
     # ARDET — total account on AR report (receives client balances)
     ex = get_account_by_name('ARDET')
@@ -6338,113 +9430,94 @@ def import_aje_entries(entries, account_map, ref_prefix, journal_account=None):
         journal_account: name of journal account (e.g. '25AJE'). If provided,
             routes all legs through this account. If None, posts as compound txns.
 
+    ALL OR NOTHING (v187): every entry is checked first (each CaseWare
+    account mapped, each entry balanced); one problem refuses the whole file
+    with every problem named, and nothing is posted. Then every leg posts in
+    ONE transaction, tagged as one aje- batch (unimport removes it whole). It
+    used to post entry by entry and skip the bad ones, and with journal
+    routing a leg failing part way left the earlier legs of that entry posted
+    and the journal account no longer netting to zero.
+
     Returns:
-        dict: {posted: int, skipped: int, errors: list}
+        dict: {posted: entries, skipped: 0, errors: [], batch: id}
     """
-    posted = 0
-    skipped = 0
-    errors = []
-
-    # Set up journal account if requested
-    journal_acct_id = None
-    if journal_account:
-        journal_acct_id = ensure_journal_account(journal_account, 'AJE')
-
-    for i, entry in enumerate(entries):
+    problems, built = [], []
+    for entry in entries:
         ref = f"{ref_prefix}{entry['num']}"
-        entry_date = entry['date']
-        desc = entry['description']
-
-        # Build transaction lines
-        txn_lines = []
-        unmapped = False
+        lines = []
         for line in entry['lines']:
             grid_acct_id = account_map.get(line['csw_account'])
             if not grid_acct_id:
-                errors.append({'entry': ref, 'reason': f"Unmapped account: {line['csw_account']}"})
-                unmapped = True
+                problems.append(f"{ref}: unmapped account {line['csw_account']}")
+                lines = None
                 break
-            txn_lines.append((grid_acct_id, line['amount_cents'], desc))
-
-        if unmapped:
-            skipped += 1
+            lines.append((grid_acct_id, line['amount_cents'], entry['description']))
+        if lines is None:
             continue
-
-        # Validate balance
-        total = sum(l[1] for l in txn_lines)
+        total = sum(l[1] for l in lines)
         if total != 0:
-            errors.append({'entry': ref, 'reason': f"Entry does not balance: off by {total/100:.2f}"})
-            skipped += 1
+            problems.append(f"{ref}: does not balance, off by {total/100:.2f}")
             continue
-
-        try:
-            if journal_acct_id:
-                # Route each leg through the journal account as separate 2-line txns
-                for acct_id, amount_cents, line_desc in txn_lines:
-                    add_transaction(entry_date, ref, desc, [
-                        (acct_id, amount_cents, line_desc),
-                        (journal_acct_id, -amount_cents, line_desc),
-                    ])
-            else:
-                # Legacy: post as one compound transaction
-                add_transaction(entry_date, ref, desc, txn_lines)
-            posted += 1
-        except ValueError as e:
-            errors.append({'entry': ref, 'reason': str(e)})
-            skipped += 1
-
-    return {'posted': posted, 'skipped': skipped, 'errors': errors}
+        built.append((ref, entry['date'], entry['description'], lines))
+    if problems:
+        raise ValueError(f"{len(problems)} of {len(entries)} AJE(s) cannot post, so NOTHING "
+                         f"was posted: " + '; '.join(problems[:10])
+                         + ('; ...' if len(problems) > 10 else ''))
+    if not built:
+        raise ValueError("No AJEs in the file.")
+    journal_acct_id = ensure_journal_account(journal_account, 'AJE') if journal_account else None
+    txns = []
+    for ref, d, desc, lines in built:
+        if journal_acct_id:
+            # Route each leg through the journal account as its own 2-line txn
+            txns += [(d, ref, desc, [(a, amt, ld), (journal_acct_id, -amt, ld)])
+                     for a, amt, ld in lines]
+        else:
+            txns.append((d, ref, desc, lines))       # legacy: one compound txn
+    with get_db() as db:
+        batch, _ = _post_batch_db(db, txns, 'aje')
+    return {'posted': len(built), 'skipped': 0, 'errors': [], 'batch': batch}
 
 
 def process_aje_file(file_path, ref_prefix, journal_account=None, ye_date=None):
-    """Full AJE pipeline: detect format, extract entries, map accounts, post.
+    """Full AJE pipeline: detect format, parse native entries, map accounts, post.
 
-    For IIF/Venice files: uses parse_csw_aje() directly.
-    For PDF/image/Excel/CSV: calls aje_extract.py for AI extraction.
+    Native QuickBooks IIF (.iif) and Venice/MYOB (.txt, .ven) files are parsed
+    directly and locally via parse_csw_aje() with zero external API calls.
+    For PDF, image, Excel, or CSV adjusting entries, have your AI agent read
+    the document locally and post via post_aje / post_transaction.
     No year-end rollforward: the perpetual RE model re-derives opening/closing RE
     automatically, so prior-period AJEs are just ordinary dated postings.
 
     Args:
-        file_path: Path to the AJE document (any format)
+        file_path: Path to the native AJE document (.iif, .txt, .ven)
         ref_prefix: Reference prefix for posted entries (e.g. '25AJE')
         journal_account: Journal account name (defaults to ref_prefix)
         ye_date: Accepted for backward compatibility; ignored (no rollforward).
 
     Returns:
-        dict with: extraction_result, mapping, posting_result, reroll_result (if applicable)
+        dict with: extraction_result, mapping, posting_result, reroll_result
     """
-    import subprocess, json
-
     if journal_account is None:
         journal_account = ref_prefix
 
     ext = os.path.splitext(file_path)[1].lower()
     native_formats = {'.iif', '.txt', '.ven'}
 
-    # Step 1: Extract entries
+    # Step 1: Extract entries (100% local, native formats only)
     if ext in native_formats:
         parsed = parse_csw_aje(file_path)
         entries = parsed['entries']
         csw_accounts = parsed['csw_accounts']
         extraction_result = {'format': parsed['format'], 'entry_count': len(entries)}
     else:
-        # Call aje_extract.py for AI extraction
-        script_dir = os.path.dirname(os.path.abspath(__file__))
-        script_path = os.path.join(script_dir, 'aje_extract.py')
-        if not os.path.exists(script_path):
-            raise ValueError(f"aje_extract.py not found at {script_path}")
-
-        result = subprocess.run(
-            [sys.executable, script_path, file_path],
-            capture_output=True, text=True, timeout=120
+        raise ValueError(
+            f"Unsupported AJE file format '{ext or '(none)'}'. "
+            "Native QuickBooks IIF (.iif) and Venice/MYOB (.txt, .ven) files are "
+            "supported directly and locally without any external API calls. "
+            "For PDF, image, Excel, or CSV adjusting entries, have your AI agent "
+            "read the document and post via post_aje / post_transaction."
         )
-        if result.returncode != 0:
-            raise ValueError(f"aje_extract.py failed: {result.stderr.strip()}")
-
-        parsed = json.loads(result.stdout)
-        entries = parsed['entries']
-        csw_accounts = parsed['csw_accounts']
-        extraction_result = {'format': 'extracted', 'entry_count': len(entries)}
 
     if not entries:
         return {'extraction_result': extraction_result, 'mapping': {},
@@ -6475,5 +9548,637 @@ def process_aje_file(file_path, ref_prefix, journal_account=None, ye_date=None):
         'posting_result': posting_result,
         'reroll_result': reroll_result,
     }
+
+
+# ─── Invoicing (posted AR entry -> PDF + handoff) ───────────────────
+# An invoice is NOT a separate database that can drift from the ledger.
+# It is a posted AR transaction rendered to PDF with the customer's contact
+# block, company header, optional payment URL, and a structured email_draft
+# so a human can attach the PDF or an AI agent can hand it to Stripe/Gmail.
+# Stored in meta (no schema change; BOOK_FORMAT stays 1).
+
+INVOICE_META_KEY = 'invoice_settings'
+_INVOICE_DEFAULTS = {
+    'address': '',
+    'email': '',
+    'tax_number': '',
+    'pay_url': '',
+    'payment_note': '',
+    'terms_days': 30,
+    'currency': '',
+}
+
+
+def _validate_pay_url(url):
+    u = str(url or '').strip()
+    if not u:
+        return ''
+    if not (u.startswith('https://') or u.startswith('http://')):
+        raise ValueError("Payment URL must start with https:// or http:// (or be blank).")
+    if any(ch.isspace() for ch in u):
+        raise ValueError("Payment URL must not contain spaces.")
+    return u
+
+
+def _validate_terms_days(val, allow_none=False):
+    if val is None or str(val).strip() == '':
+        if allow_none:
+            return None
+        return 30
+    try:
+        n = int(str(val).strip())
+    except ValueError:
+        raise ValueError(f"Invalid terms_days '{val}': must be a whole number of days (0 or more).")
+    if n < 0 or n > 3650:
+        raise ValueError(f"terms_days must be between 0 and 3650 (got {n}).")
+    return n
+
+
+def get_invoice_settings():
+    """Company-level invoice header and payment defaults (stored in meta)."""
+    import json
+    raw = get_meta(INVOICE_META_KEY, '')
+    out = dict(_INVOICE_DEFAULTS)
+    if raw:
+        try:
+            saved = json.loads(raw)
+            if isinstance(saved, dict):
+                for k in out:
+                    if k in saved and saved[k] is not None:
+                        out[k] = saved[k]
+        except ValueError:
+            pass
+    out['terms_days'] = _validate_terms_days(out.get('terms_days', 30))
+    return out
+
+
+def set_invoice_settings(address=None, email=None, tax_number=None,
+                         pay_url=None, payment_note=None, terms_days=None,
+                         currency=None):
+    """Update company invoice defaults. Absent/None fields stay unchanged."""
+    import json
+    cur = get_invoice_settings()
+    if address is not None:
+        cur['address'] = str(address).strip()
+    if email is not None:
+        cur['email'] = str(email).strip()
+    if tax_number is not None:
+        cur['tax_number'] = str(tax_number).strip()
+    if pay_url is not None:
+        cur['pay_url'] = _validate_pay_url(pay_url)
+    if payment_note is not None:
+        cur['payment_note'] = str(payment_note).strip()
+    if terms_days is not None:
+        cur['terms_days'] = _validate_terms_days(terms_days)
+    if currency is not None:
+        cur['currency'] = str(currency).strip().upper()[:10]
+    set_meta(INVOICE_META_KEY, json.dumps(cur))
+    return cur
+
+
+def get_contact(account_name):
+    """Return customer/vendor contact block for an account (defaults from account)."""
+    import json
+    acct = get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: '{account_name}'")
+    raw = get_meta(f"contact_{acct['id']}", '')
+    saved = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                saved = parsed
+        except ValueError:
+            pass
+    return {
+        'account': acct['name'],
+        'account_id': acct['id'],
+        'name': (saved.get('name') or '').strip() or acct['description'] or acct['name'],
+        'email': (saved.get('email') or '').strip(),
+        'address': (saved.get('address') or '').strip(),
+        'terms_days': saved.get('terms_days', None),
+        'pay_url': (saved.get('pay_url') or '').strip(),
+    }
+
+
+def set_contact(account_name, name=None, email=None, address=None,
+                terms_days=None, pay_url=None):
+    """Save contact details for a posting account (e.g. AR.ACME). None = unchanged."""
+    import json
+    acct = get_account_by_name(account_name)
+    if not acct:
+        raise ValueError(f"Account not found: '{account_name}'")
+    if acct['account_type'] == 'total':
+        raise ValueError(f"Cannot set a contact on total account '{acct['name']}'.")
+    raw = get_meta(f"contact_{acct['id']}", '')
+    cur = {}
+    if raw:
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                cur = parsed
+        except ValueError:
+            pass
+    if name is not None:
+        cur['name'] = str(name).strip()
+    if email is not None:
+        cur['email'] = str(email).strip()
+    if address is not None:
+        cur['address'] = str(address).strip()
+    if terms_days is not None:
+        cur['terms_days'] = _validate_terms_days(terms_days, allow_none=True)
+    if pay_url is not None:
+        cur['pay_url'] = _validate_pay_url(pay_url)
+    set_meta(f"contact_{acct['id']}", json.dumps(cur))
+    return get_contact(acct['name'])
+
+
+def list_contacts():
+    """Return all accounts that have saved contact info, sorted by account name."""
+    import json
+    with get_db() as db:
+        rows = db.execute("SELECT key, value FROM meta WHERE key LIKE 'contact_%'").fetchall()
+        accts = {r['id']: dict(r) for r in db.execute("SELECT id, name, description FROM accounts").fetchall()}
+    out = []
+    for r in rows:
+        suffix = r['key'][8:]
+        if not suffix.isdigit():
+            continue
+        aid = int(suffix)
+        acct = accts.get(aid)
+        if not acct:
+            continue
+        try:
+            saved = json.loads(r['value']) if r['value'] else {}
+        except ValueError:
+            saved = {}
+        out.append({
+            'account': acct['name'],
+            'account_id': aid,
+            'name': (saved.get('name') or '').strip() or acct['description'] or acct['name'],
+            'email': (saved.get('email') or '').strip(),
+            'address': (saved.get('address') or '').strip(),
+            'terms_days': saved.get('terms_days', None),
+            'pay_url': (saved.get('pay_url') or '').strip(),
+        })
+    out.sort(key=lambda c: c['account'].upper())
+    return out
+
+
+def _invoice_tax_accounts(db):
+    names = set()
+    for r in db.execute("SELECT collected_account, paid_account FROM tax_codes").fetchall():
+        for col in ('collected_account', 'paid_account'):
+            if r[col]:
+                names.add(r[col].strip().upper())
+    return names
+
+
+def _is_ar_like(acct_name, acct_id, db):
+    up = (acct_name or '').upper()
+    if up == 'AR' or up.startswith('AR.'):
+        return True
+    if db.execute("SELECT 1 FROM meta WHERE key=?", (f"contact_{acct_id}",)).fetchone():
+        return True
+    rows = db.execute(
+        "SELECT total_to_1, total_to_2, total_to_3, total_to_4, total_to_5, total_to_6 "
+        "FROM report_items WHERE account_id=?", (acct_id,)
+    ).fetchall()
+    for r in rows:
+        for i in range(1, 7):
+            t = (r[f'total_to_{i}'] or '').upper()
+            if t in ('AR', 'ARDET', 'TOTAR'):
+                return True
+    return False
+
+
+def build_invoice_data(txn_id, pay_url=None, due_date=None, note=None,
+                       customer_account=None):
+    """Build structured invoice data from a posted transaction (read-only).
+
+    An invoice is a posted transaction with a positive debit leg to a customer
+    AR account (or a single debit leg for cash/custom accounts). Returns all
+    data needed by pdf_reports.invoice_pdf() plus an email_draft dict for
+    agent or human delivery.
+    """
+    txn, lines = get_transaction(int(txn_id))
+    if not txn:
+        raise ValueError(f"Transaction #{txn_id} not found.")
+    if not lines:
+        raise ValueError(f"Transaction #{txn_id} has no lines.")
+
+    with get_db() as db:
+        tax_accts = _invoice_tax_accounts(db)
+        if customer_account:
+            target = customer_account.strip().upper()
+            matches = [l for l in lines if l['account_name'].upper() == target]
+            if not matches:
+                raise ValueError(
+                    f"Account '{customer_account}' is not on transaction #{txn_id}."
+                )
+            pos = [l for l in matches if l['amount'] > 0]
+            if not pos:
+                raise ValueError(
+                    f"Account '{customer_account}' on transaction #{txn_id} is not a positive debit "
+                    f"(invoices require a debit to the customer account)."
+                )
+            ar_line = pos[0]
+        else:
+            pos_lines = [l for l in lines if l['amount'] > 0]
+            if not pos_lines:
+                raise ValueError(f"Transaction #{txn_id} has no positive debit line.")
+            ar_candidates = [l for l in pos_lines
+                             if _is_ar_like(l['account_name'], l['account_id'], db)]
+            if len(ar_candidates) == 1:
+                ar_line = ar_candidates[0]
+            elif len(ar_candidates) > 1:
+                names = ', '.join(l['account_name'] for l in ar_candidates)
+                raise ValueError(
+                    f"Transaction #{txn_id} has multiple customer/AR debit lines ({names}). "
+                    f"Pass customer_account to pick one."
+                )
+            elif len(pos_lines) == 1:
+                ar_line = pos_lines[0]
+            else:
+                names = ', '.join(l['account_name'] for l in pos_lines)
+                raise ValueError(
+                    f"Transaction #{txn_id} has multiple debit lines ({names}) and none is an AR/contact account. "
+                    f"Pass customer_account to pick the customer leg."
+                )
+
+    company = get_meta('company_name', 'My Books')
+    settings = get_invoice_settings()
+    contact = get_contact(ar_line['account_name'])
+
+    line_items = []
+    tax_lines = []
+    for l in lines:
+        if l['id'] == ar_line['id']:
+            continue
+        amt = -int(l['amount'])   # credit to revenue/tax = positive invoice charge
+        up = (l['account_name'] or '').upper()
+        if up in tax_accts or up.startswith(('GST.', 'HST.', 'TAX.')):
+            tax_lines.append({
+                'account': l['account_name'],
+                'label': (l['acct_desc'] or '').strip() or l['account_name'],
+                'amount_cents': amt,
+            })
+        else:
+            desc = ((l['description'] or '').strip()
+                    or (txn['description'] or '').strip()
+                    or (l['acct_desc'] or '').strip()
+                    or l['account_name'])
+            line_items.append({
+                'account': l['account_name'],
+                'description': desc,
+                'amount_cents': amt,
+            })
+
+    subtotal_cents = sum(i['amount_cents'] for i in line_items)
+    tax_cents = sum(t['amount_cents'] for t in tax_lines)
+    total_cents = int(ar_line['amount'])
+    if subtotal_cents + tax_cents != total_cents:
+        raise ValueError(
+            f"Transaction #{txn_id} lines do not foot to customer debit "
+            f"({subtotal_cents} + {tax_cents} != {total_cents})."
+        )
+
+    inv_num = (txn['reference'] or '').strip() or f"INV-{txn['id']}"
+    inv_date = txn['date']
+    terms_days = contact['terms_days'] if contact['terms_days'] is not None else settings['terms_days']
+    if due_date and str(due_date).strip():
+        dd = normalize_date(str(due_date).strip())
+        if not dd:
+            raise ValueError(f"Invalid due_date '{due_date}'. Use YYYY-MM-DD.")
+        due_str = dd
+    else:
+        dt = datetime.strptime(inv_date[:10], '%Y-%m-%d') + timedelta(days=terms_days)
+        due_str = dt.strftime('%Y-%m-%d')
+
+    if pay_url is not None and str(pay_url).strip() != '':
+        final_pay_url = _validate_pay_url(pay_url)
+    elif contact['pay_url']:
+        final_pay_url = contact['pay_url']
+    else:
+        final_pay_url = settings['pay_url']
+
+    currency = settings['currency']
+    total_fmt = f"${total_cents / 100:,.2f}" + (f" {currency}" if currency else "")
+    payment_note = settings['payment_note']
+    memo = str(note or '').strip()
+
+    body_lines = [
+        f"Hello {contact['name']},",
+        "",
+        f"Please find attached invoice {inv_num} dated {inv_date} for {total_fmt}.",
+        f"Due date: {due_str}" + (f" (Net {terms_days})" if terms_days else " (Due on receipt)"),
+    ]
+    if final_pay_url:
+        body_lines.extend(["", f"Pay online: {final_pay_url}"])
+    if payment_note:
+        body_lines.extend(["", payment_note])
+    if memo:
+        body_lines.extend(["", memo])
+    body_lines.extend(["", "Thank you,", company])
+
+    return {
+        'txn_id': txn['id'],
+        'invoice_number': inv_num,
+        'date': inv_date,
+        'due_date': due_str,
+        'terms_days': terms_days,
+        'company': {
+            'name': company,
+            'address': settings['address'],
+            'email': settings['email'],
+            'tax_number': settings['tax_number'],
+        },
+        'customer': contact,
+        'line_items': line_items,
+        'tax_lines': tax_lines,
+        'subtotal_cents': subtotal_cents,
+        'tax_cents': tax_cents,
+        'total_cents': total_cents,
+        'total_formatted': total_fmt,
+        'currency': currency,
+        'pay_url': final_pay_url,
+        'payment_note': payment_note,
+        'note': memo,
+        'email_draft': {
+            'to': contact['email'],
+            'subject': f"Invoice {inv_num} from {company} ({total_fmt})",
+            'body': "\n".join(body_lines),
+        },
+    }
+
+
+def default_invoice_path(inv_number):
+    """Default PDF output path: <book_dir>/invoices/INV-<safe_ref>.pdf."""
+    base = client_dir() or os.getcwd()
+    safe = _re.sub(r'[^A-Za-z0-9._-]+', '-', str(inv_number or 'invoice')).strip('-') or 'invoice'
+    if not safe.upper().startswith('INV-'):
+        safe = f"INV-{safe}"
+    return os.path.join(base, 'invoices', f"{safe}.pdf")
+
+
+def _next_invoice_number(customer_acct=None):
+    """Pick next invoice reference: customer account's next_ref if set, else
+    auto-increment INV-1001 above existing numeric/INV- refs."""
+    if customer_acct and customer_acct['next_ref']:
+        return str(customer_acct['next_ref'])
+    highest = 1000
+    with get_db() as db:
+        for (ref,) in db.execute("SELECT reference FROM transactions WHERE reference != ''").fetchall():
+            m = _re.match(r'^(?:INV-)?(\d+)$', (ref or '').strip(), _re.I)
+            if m:
+                n = int(m.group(1))
+                if n > highest:
+                    highest = n
+    return f"INV-{highest + 1}"
+
+
+def _make_customer_code(name):
+    """Derive a clean unique AR.<CODE> account name from a customer name."""
+    cleaned = _re.sub(r'[^A-Za-z0-9]+', '', (name or '').upper())[:12] or 'CUST'
+    base = f"AR.{cleaned}"
+    cand = base
+    n = 2
+    while get_account_by_name(cand):
+        cand = f"{base}{n}"
+        n += 1
+    return cand
+
+
+def create_invoice(customer_account=None, date_str=None, items=None,
+                   reference=None, pay_url=None, due_date=None, note=None,
+                   new_customer_name=None, new_customer_email=None,
+                   new_customer_address=None):
+    """Post a balanced AR invoice transaction and return build_invoice_data().
+
+    Single model door for GUI, MCP, and CLI manual invoice creation:
+    - Either pick an existing customer_account (e.g. AR.ACME) OR pass
+      new_customer_name (auto-creates AR.<CODE> on the AR subledger + saves contact).
+    - items: list of {'description': str, 'account': str (default REV.SVC),
+      'amount_cents': int (>0, net before tax), 'tax_code': str (optional)}.
+    - Tax is tax-EXCLUSIVE on customer invoices: tax = round(net * rate / 100),
+      posted to the tax code's collected_account (fallback GST.OUT).
+    - Posts through add_transaction() so lock dates, fiscal ceiling, and audit
+      trail apply identically on every door.
+    """
+    if not items or not isinstance(items, list):
+        raise ValueError("An invoice requires at least one line item.")
+
+    d_norm = normalize_date(str(date_str or '').strip()) if date_str else date.today().isoformat()
+    if not d_norm:
+        raise ValueError(f"Invalid invoice date '{date_str}'. Use YYYY-MM-DD.")
+
+    # Resolve or create customer AR account
+    cust_acct = None
+    if customer_account and str(customer_account).strip():
+        cust_acct = get_account_by_name(str(customer_account).strip())
+        if not cust_acct:
+            raise ValueError(f"Customer account not found: '{customer_account}'")
+        if cust_acct['account_type'] == 'total':
+            raise ValueError(f"'{cust_acct['name']}' is a total account; pick a customer detail account.")
+    elif new_customer_name and str(new_customer_name).strip():
+        cname = str(new_customer_name).strip()
+        # Ensure AR subledger report exists so customer rolls cleanly into BS
+        ar_rpt = find_report_by_name('AR')
+        if not ar_rpt:
+            setup_detailed_ar()
+            ar_rpt = find_report_by_name('AR')
+        code = _make_customer_code(cname)
+        aid = add_account(code, 'D', cname, 'posting')
+        if ar_rpt:
+            ardet = get_account_by_name('ARDET')
+            add_report_item(ar_rpt['id'], 'account', account_id=aid,
+                            description=cname, indent=1,
+                            total_to_1=ardet['name'] if ardet else '')
+        cust_acct = get_account(aid)
+        set_contact(code, name=cname,
+                    email=(new_customer_email or '').strip() if new_customer_email is not None else '',
+                    address=(new_customer_address or '').strip() if new_customer_address is not None else '')
+    else:
+        raise ValueError("Choose a customer account or enter a new customer name.")
+
+    # Build double-entry lines: credit revenue lines + credit tax lines, debit AR total
+    rev_lines = []
+    tax_totals = {}   # tax_acct_id -> [tax_acct_name, cents, label]
+    subtotal = 0
+    for idx, it in enumerate(items, 1):
+        desc = str(it.get('description', '') or '').strip()
+        if not desc:
+            raise ValueError(f"Line {idx}: description is required.")
+        amt = int(it.get('amount_cents', 0))
+        if amt == 0:
+            raise ValueError(f"Line {idx}: amount cannot be zero.")
+        acct_name = str(it.get('account', '') or 'REV.SVC').strip()
+        acct = get_account_by_name(acct_name)
+        if not acct:
+            raise ValueError(f"Line {idx}: revenue account '{acct_name}' not found.")
+        if acct['account_type'] == 'total':
+            raise ValueError(f"Line {idx}: '{acct['name']}' is a total account.")
+        rev_lines.append((acct['id'], -amt, desc))
+        subtotal += amt
+
+        tc_id = str(it.get('tax_code', '') or '').strip()
+        if tc_id:
+            tc = get_tax_code(tc_id)
+            if not tc:
+                raise ValueError(f"Line {idx}: tax code '{tc_id}' not found.")
+            rate = float(tc['rate_percent'] or 0)
+            if rate > 0:
+                tax_cents = int(round(amt * rate / 100.0))
+                if tax_cents:
+                    t_acct_name = (tc['collected_account'] or '').strip() or 'GST.OUT'
+                    t_acct = get_account_by_name(t_acct_name)
+                    if not t_acct:
+                        raise ValueError(
+                            f"Line {idx}: tax account '{t_acct_name}' for code '{tc['id']}' not found in chart."
+                        )
+                    prev = tax_totals.get(t_acct['id'])
+                    if prev:
+                        prev[1] += tax_cents
+                    else:
+                        tax_totals[t_acct['id']] = [t_acct['name'], tax_cents, tc['description'] or tc['id']]
+
+    total_tax = sum(v[1] for v in tax_totals.values())
+    total_due = subtotal + total_tax
+    if total_due <= 0:
+        raise ValueError("Invoice total must be greater than zero.")
+
+    # Validate pay_url & due_date BEFORE posting so nothing posts on bad input
+    if pay_url is not None and str(pay_url).strip() != '':
+        _validate_pay_url(pay_url)
+    if due_date and str(due_date).strip():
+        if not normalize_date(str(due_date).strip()):
+            raise ValueError(f"Invalid due_date '{due_date}'. Use YYYY-MM-DD.")
+
+    ref = str(reference or '').strip() or _next_invoice_number(cust_acct)
+    first_desc = items[0].get('description', '').strip()
+    txn_desc = f"Invoice {ref} — {cust_acct['description'] or cust_acct['name']}"
+    if first_desc:
+        txn_desc = first_desc[:80]
+
+    txn_lines = [(cust_acct['id'], total_due, f"Invoice {ref}")]
+    txn_lines.extend(rev_lines)
+    for t_aid, (_tname, t_cents, t_lbl) in tax_totals.items():
+        txn_lines.append((t_aid, -t_cents, t_lbl))
+
+    txn_id = add_transaction(d_norm, ref, txn_desc, txn_lines)
+    # Bump customer next_ref if we consumed it
+    if cust_acct['next_ref'] and ref == str(cust_acct['next_ref']):
+        bump_next_ref(cust_acct['id'])
+
+    return build_invoice_data(txn_id, pay_url=pay_url, due_date=due_date,
+                              note=note, customer_account=cust_acct['name'])
+
+
+def list_invoices(limit=100):
+    """List posted AR/customer debit transactions (newest first) for /invoices."""
+    with get_db() as db:
+        rows = db.execute("""
+            SELECT t.id as txn_id, t.date, t.reference, t.description,
+                   l.amount as total_cents, a.id as acct_id, a.name as acct_name,
+                   a.description as acct_desc
+            FROM transactions t
+            JOIN lines l ON l.transaction_id = t.id
+            JOIN accounts a ON l.account_id = a.id
+            WHERE l.amount > 0
+              AND (UPPER(a.name) = 'AR'
+                   OR UPPER(a.name) LIKE 'AR.%'
+                   OR EXISTS (SELECT 1 FROM meta m WHERE m.key = 'contact_' || a.id))
+            ORDER BY t.date DESC, t.id DESC
+            LIMIT ?
+        """, (int(limit),)).fetchall()
+    settings = get_invoice_settings()
+    currency = settings['currency']
+    out = []
+    seen = set()
+    for r in rows:
+        if r['txn_id'] in seen:
+            continue
+        seen.add(r['txn_id'])
+        contact = get_contact(r['acct_name'])
+        inv_num = (r['reference'] or '').strip() or f"INV-{r['txn_id']}"
+        total_cents = int(r['total_cents'])
+        out.append({
+            'txn_id': r['txn_id'],
+            'invoice_number': inv_num,
+            'date': r['date'],
+            'description': r['description'] or '',
+            'customer_account': r['acct_name'],
+            'customer_name': contact['name'],
+            'customer_email': contact['email'],
+            'total_cents': total_cents,
+            'total_formatted': f"${total_cents / 100:,.2f}" + (f" {currency}" if currency else ""),
+        })
+    return out
+
+
+def create_demo_books(path, tax_preset='none'):
+    """Build a realistic, self-contained demo company so first-time users see
+    live Balance Sheet, Income Statement, Ledgers, and printable PDF invoices
+    in 5 seconds."""
+    create_starter_books(path, 'Apex Advisory Studio', '12-31',
+                         business_type='services', working_year=2026,
+                         tax_preset=tax_preset,
+                         custom_tax={'code': 'TX', 'description': 'Sales Tax 5%',
+                                     'rate': 5.0, 'account': 'TAX.OUT'} if tax_preset == 'none' else None)
+    set_invoice_settings(
+        address='200 Market Street, Suite 400',
+        email='billing@apexadvisory.example',
+        tax_number='TAX-904812',
+        pay_url='https://pay.example.com/apex-advisory',
+        payment_note='Bank transfer or online card payment accepted. Thank you!',
+        terms_days=30,
+        currency='USD',
+    )
+    setup_detailed_ar()
+    ar_rpt = find_report_by_name('AR')
+    ar1 = add_account('AR.NORTHWOOD', 'D', 'Northwood Logistics Inc')
+    ar2 = add_account('AR.BRIGHTLINE', 'D', 'Brightline Design Co')
+    if ar_rpt:
+        add_report_item(ar_rpt['id'], 'account', account_id=ar1, description='Northwood Logistics Inc', indent=1, total_to_1='ARDET')
+        add_report_item(ar_rpt['id'], 'account', account_id=ar2, description='Brightline Design Co', indent=1, total_to_1='ARDET')
+    set_contact('AR.NORTHWOOD', name='Northwood Logistics Inc', email='ap@northwood.example',
+                address='850 Harbor Blvd\nSeattle, WA 98101', terms_days=30)
+    set_contact('AR.BRIGHTLINE', name='Brightline Design Co', email='finance@brightline.example',
+                address='410 Oak Ave\nAustin, TX 78701', terms_days=15)
+
+    bank = get_account_by_name('BANK.CHQ')['id']
+    cap = get_account_by_name('CAPITAL')['id']
+    rent = get_account_by_name('EX.RENT')['id']
+    comp = get_account_by_name('EX.COMP')['id']
+    office = get_account_by_name('EX.OFFICE')['id']
+    sc = get_account_by_name('EX.SC')['id']
+    phone = get_account_by_name('EX.PHONE')['id']
+    tax_code = 'G5' if tax_preset == 'canada' else 'TX'
+
+    add_transaction('2026-01-02', 'INIT', 'Founder initial capital', [(bank, 2500000, ''), (cap, -2500000, '')])
+    first_inv = create_invoice(
+        customer_account='AR.NORTHWOOD', date_str='2026-01-15', reference='INV-1001',
+        items=[{'description': 'January Operations Advisory Retainer', 'account': 'REV.SVC',
+                'amount_cents': 650000, 'tax_code': tax_code}],
+    )
+    add_transaction('2026-01-29', 'PMT-1001', 'Payment — Northwood INV-1001',
+                    [(bank, first_inv['total_cents'], ''), (ar1, -first_inv['total_cents'], '')])
+    add_transaction('2026-02-01', 'RENT-02', 'Studio office rent — February', [(rent, 220000, ''), (bank, -220000, '')])
+    add_transaction('2026-02-05', 'SW-01', 'Cloud & accounting tools', [(comp, 18500, ''), (bank, -18500, '')])
+    add_transaction('2026-02-10', 'OFF-01', 'Monitor & desk supplies', [(office, 42000, ''), (bank, -42000, '')])
+    add_transaction('2026-02-14', 'TEL-01', 'Business fiber & mobile', [(phone, 14500, ''), (bank, -14500, '')])
+    add_transaction('2026-02-28', 'FEE-02', 'Monthly business banking fee', [(sc, 1995, ''), (bank, -1995, '')])
+    create_invoice(
+        customer_account='AR.BRIGHTLINE', date_str='2026-03-01', reference='INV-1002',
+        items=[
+            {'description': 'Q1 Financial Systems Architecture', 'account': 'REV.SVC',
+             'amount_cents': 480000, 'tax_code': tax_code},
+            {'description': 'Executive Workshop (2 hrs)', 'account': 'REV.SVC',
+             'amount_cents': 60000, 'tax_code': tax_code},
+        ],
+    )
+    return path
+
 
 

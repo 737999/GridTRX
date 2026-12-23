@@ -1,0 +1,286 @@
+{% extends "base.html" %}
+{% block title %}Invoices{% endblock %}
+{% block breadcrumb %}
+<div class="breadcrumb"><a href="/">Home</a><span class="sep">▸</span>Invoices</div>
+{% endblock %}
+{% block content %}
+<style>
+  .inv-grid { display:grid; grid-template-columns:1.35fr 1fr; gap:14px; align-items:start; }
+  @media (max-width: 960px) { .inv-grid { grid-template-columns:1fr; } }
+  .inv-card { background:var(--surface); border:1px solid var(--border); border-radius:4px; padding:12px 14px; margin-bottom:12px; }
+  .inv-card h2 { font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.5px;
+    color:var(--accent); margin:0 0 10px; padding-bottom:5px; border-bottom:1px solid var(--border-light); }
+  .inv-lines th, .inv-lines td { padding:4px 5px; }
+  .inv-tot { display:flex; justify-content:flex-end; gap:18px; margin-top:8px; font-family:var(--mono); font-size:12px; }
+  .inv-tot .grand { font-weight:700; font-size:14px; color:var(--text); }
+  .inv-sub { font-size:11px; color:var(--muted); margin:0 0 8px; }
+  .copy-ok { font-size:10px; color:var(--pos); font-weight:700; margin-left:4px; }
+</style>
+
+<div class="toolbar">
+  <h1>Invoices</h1>
+  <span class="spacer"></span>
+  <span class="inv-sub" style="margin:0">Every invoice posts a balanced AR entry straight to the ledger and renders a clean PDF.</span>
+</div>
+
+<div class="inv-grid">
+  <!-- Left: Create Invoice -->
+  <div>
+    <div class="inv-card">
+      <h2>Create Invoice</h2>
+      <form method="post" action="{{ url_for('create_invoice_route') }}" id="invForm">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Customer</label>
+            <select name="customer_account" id="custSelect" onchange="onCustChange()">
+              <option value="__new__">+ New Customer…</option>
+              {% for c in customers %}
+              <option value="{{ c.account }}" data-pay="{{ c.pay_url }}" data-terms="{{ c.terms_days if c.terms_days is not none else '' }}">
+                {{ c.name }} ({{ c.account }})
+              </option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Invoice Date</label>
+            <input type="text" name="date" value="{{ today }}" required placeholder="yyyy-mm-dd" style="font-family:var(--mono)">
+          </div>
+          <div class="form-group">
+            <label>Invoice # (blank = auto)</label>
+            <input type="text" name="reference" placeholder="{{ next_inv_num }}" style="font-family:var(--mono)">
+          </div>
+        </div>
+
+        <div id="newCustBox" style="background:var(--surface-raised);border:1px solid var(--border-light);border-radius:3px;padding:8px 10px;margin-bottom:10px">
+          <div class="form-row">
+            <div class="form-group" style="margin-bottom:4px">
+              <label>New Customer Name</label>
+              <input type="text" name="new_customer_name" id="newCustName" placeholder="e.g. Acme Corp">
+            </div>
+            <div class="form-group" style="margin-bottom:4px">
+              <label>Customer Email (for email handoff)</label>
+              <input type="text" name="new_customer_email" placeholder="ap@acme.com">
+            </div>
+          </div>
+          <div class="form-group" style="margin-bottom:0">
+            <label>Billing Address (optional)</label>
+            <input type="text" name="new_customer_address" placeholder="123 Main St, City, State/Prov">
+          </div>
+        </div>
+
+        <table class="inv-lines" id="invLinesTable">
+          <thead>
+            <tr>
+              <th>Description</th>
+              <th style="width:140px">Revenue Acct</th>
+              <th style="width:100px" class="num">Amount (pre-tax)</th>
+              <th style="width:105px">Tax</th>
+              <th style="width:28px"></th>
+            </tr>
+          </thead>
+          <tbody id="invLineBody">
+            <tr>
+              <td><input type="text" name="item_desc[]" placeholder="Consulting services, retainer, etc." required></td>
+              <td>
+                <select name="item_account[]">
+                  {% for a in rev_accounts %}
+                  <option value="{{ a.name }}" {% if a.name == default_rev %}selected{% endif %}>{{ a.name }}{% if a.description %} — {{ a.description[:22] }}{% endif %}</option>
+                  {% endfor %}
+                </select>
+              </td>
+              <td><input type="text" name="item_amount[]" class="amount-input inv-amt" placeholder="0.00" oninput="recalcInv()" required></td>
+              <td>
+                <select name="item_tax[]" class="inv-tax" onchange="recalcInv()">
+                  <option value="" data-rate="0">No tax</option>
+                  {% for tc in tax_codes %}{% if tc.rate_percent > 0 %}
+                  <option value="{{ tc.id }}" data-rate="{{ tc.rate_percent }}" {% if tc.id == default_tax %}selected{% endif %}>{{ tc.id }} ({{ tc.rate_percent }}%)</option>
+                  {% endif %}{% endfor %}
+                </select>
+              </td>
+              <td><button type="button" class="btn btn-sm btn-danger" onclick="delInvRow(this)" title="Remove line">×</button></td>
+            </tr>
+          </tbody>
+        </table>
+        <div style="margin-top:6px;display:flex;align-items:center;justify-content:space-between">
+          <button type="button" class="btn btn-sm" onclick="addInvRow()">+ Add Line</button>
+          <div class="inv-tot">
+            <span>Subtotal: <b id="invSub">$0.00</b></span>
+            <span>Tax: <b id="invTax">$0.00</b></span>
+            <span class="grand">Total: <span id="invGrand">$0.00</span></span>
+          </div>
+        </div>
+
+        <div class="form-row" style="margin-top:10px">
+          <div class="form-group">
+            <label>Pay Online URL (Stripe / PayPal / Square — optional)</label>
+            <input type="text" name="pay_url" id="invPayUrl" value="{{ inv_settings.pay_url }}" placeholder="https://buy.stripe.com/...">
+          </div>
+          <div class="form-group" style="max-width:150px">
+            <label>Due Date (blank = terms)</label>
+            <input type="text" name="due_date" placeholder="yyyy-mm-dd" style="font-family:var(--mono)">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Invoice Note / PO # (optional)</label>
+          <input type="text" name="note" placeholder="e.g. PO #1234 — Thank you!">
+        </div>
+
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button type="submit" name="after" value="list" class="btn btn-primary">Create Invoice</button>
+          <button type="submit" name="after" value="pdf" class="btn">Create &amp; Download PDF</button>
+        </div>
+      </form>
+    </div>
+
+    <!-- Collapsible Invoice Header & Payment Defaults -->
+    <details class="inv-card" {% if not inv_settings.email and not inv_settings.address %}open{% endif %}>
+      <summary style="cursor:pointer;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.5px;color:var(--accent)">
+        Invoice Header &amp; Payment Defaults
+      </summary>
+      <form method="post" action="{{ url_for('invoice_settings_route') }}" style="margin-top:10px">
+        <div class="form-row">
+          <div class="form-group">
+            <label>Your Billing Email</label>
+            <input type="text" name="email" value="{{ inv_settings.email }}" placeholder="billing@yourcompany.com">
+          </div>
+          <div class="form-group">
+            <label>Tax / Registration # (optional)</label>
+            <input type="text" name="tax_number" value="{{ inv_settings.tax_number }}" placeholder="GST / EIN / VAT #">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Your Business Address</label>
+          <textarea name="address" style="min-height:44px" placeholder="123 Main St&#10;City, State/Prov Postal">{{ inv_settings.address }}</textarea>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label>Default Pay Online URL</label>
+            <input type="text" name="pay_url" value="{{ inv_settings.pay_url }}" placeholder="https://buy.stripe.com/...">
+          </div>
+          <div class="form-group" style="max-width:110px">
+            <label>Terms (days)</label>
+            <input type="number" name="terms_days" value="{{ inv_settings.terms_days }}" min="0" max="3650">
+          </div>
+          <div class="form-group" style="max-width:95px">
+            <label>Currency</label>
+            <input type="text" name="currency" value="{{ inv_settings.currency }}" placeholder="USD / CAD">
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Payment Instructions (e-Transfer, wire, cheque, etc.)</label>
+          <input type="text" name="payment_note" value="{{ inv_settings.payment_note }}" placeholder="e.g. Pay online above or send e-Transfer to billing@yourcompany.com">
+        </div>
+        <button type="submit" class="btn btn-sm btn-primary">Save Defaults</button>
+      </form>
+    </details>
+  </div>
+
+  <!-- Right: Recent Invoices -->
+  <div class="inv-card">
+    <h2>Recent Invoices</h2>
+    {% if invoices %}
+    <table>
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>Date</th>
+          <th>Customer</th>
+          <th class="num">Total</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for inv in invoices %}
+        <tr {% if created_id == inv.txn_id %}style="background:var(--accent-bg)"{% endif %}>
+          <td style="font-family:var(--mono);font-weight:600">{{ inv.invoice_number }}</td>
+          <td style="font-family:var(--mono)">{{ inv.date }}</td>
+          <td>
+            <div>{{ inv.customer_name }}</div>
+            {% if inv.customer_email %}<div style="font-size:10px;color:var(--muted)">{{ inv.customer_email }}</div>{% endif %}
+          </td>
+          <td class="num">{{ inv.total_formatted }}</td>
+          <td style="white-space:nowrap">
+            <a href="{{ url_for('invoice_pdf_route', txn_id=inv.txn_id) }}" class="btn btn-sm btn-primary" title="Download PDF invoice">PDF</a>
+            <button type="button" class="btn btn-sm" onclick="copyEmailDraft({{ inv.txn_id }}, this)" title="Copy ready-to-send email text">Copy Email</button>
+            <a href="{{ url_for('edit_transaction', txn_id=inv.txn_id) }}" class="btn btn-sm" title="Edit posted entry">Edit</a>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="inv-sub">No invoices posted yet. Create your first invoice on the left — it posts directly to Accounts Receivable and generates a ready-to-send PDF.</p>
+    {% endif %}
+  </div>
+</div>
+
+<script>
+const DEFAULT_PAY_URL = {{ inv_settings.pay_url|tojson }};
+function onCustChange() {
+  const sel = document.getElementById('custSelect');
+  const isNew = sel.value === '__new__';
+  document.getElementById('newCustBox').style.display = isNew ? '' : 'none';
+  document.getElementById('newCustName').required = isNew;
+  const opt = sel.options[sel.selectedIndex];
+  const custPay = opt ? (opt.getAttribute('data-pay') || '') : '';
+  document.getElementById('invPayUrl').value = custPay || DEFAULT_PAY_URL;
+}
+function addInvRow() {
+  const body = document.getElementById('invLineBody');
+  const clone = body.rows[0].cloneNode(true);
+  clone.querySelectorAll('input').forEach(i => i.value = '');
+  body.appendChild(clone);
+  recalcInv();
+}
+function delInvRow(btn) {
+  const body = document.getElementById('invLineBody');
+  if (body.rows.length <= 1) return;
+  btn.closest('tr').remove();
+  recalcInv();
+}
+function recalcInv() {
+  let sub = 0, tax = 0;
+  document.querySelectorAll('#invLineBody tr').forEach(tr => {
+    const raw = (tr.querySelector('.inv-amt').value || '').replace(/[$,\s]/g, '');
+    const v = parseFloat(raw);
+    if (!isNaN(v)) {
+      const cents = Math.round(v * 100);
+      sub += cents;
+      const sel = tr.querySelector('.inv-tax');
+      const rate = parseFloat(sel.options[sel.selectedIndex]?.getAttribute('data-rate') || '0');
+      if (rate > 0) tax += Math.round(cents * rate / 100);
+    }
+  });
+  const fmt = c => '$' + (c / 100).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  document.getElementById('invSub').textContent = fmt(sub);
+  document.getElementById('invTax').textContent = fmt(tax);
+  document.getElementById('invGrand').textContent = fmt(sub + tax);
+}
+async function copyEmailDraft(txnId, btn) {
+  try {
+    const r = await fetch('/api/invoice/' + txnId + '/draft');
+    const d = await r.json();
+    if (!d.ok) { alert(d.error || 'Could not load email draft'); return; }
+    const text = 'To: ' + (d.to || '') + '\nSubject: ' + d.subject + '\n\n' + d.body;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text; document.body.appendChild(ta); ta.select();
+      document.execCommand('copy'); ta.remove();
+    }
+    const orig = btn.textContent;
+    btn.textContent = 'Copied ✓';
+    setTimeout(() => btn.textContent = orig, 1500);
+  } catch (e) {
+    alert('Copy failed: ' + e.message);
+  }
+}
+// Default to existing customer if any exist, otherwise New Customer
+(function() {
+  const sel = document.getElementById('custSelect');
+  if (sel.options.length > 1) sel.selectedIndex = 1;
+  onCustChange();
+})();
+</script>
+{% endblock %}

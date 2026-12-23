@@ -14,7 +14,7 @@ from datetime import datetime, date, timedelta
 import io
 from urllib.parse import quote
 from flask import (Flask, render_template, request, redirect, url_for, 
-                   flash, jsonify, send_file, session)
+                   flash, jsonify, send_file, session, g as _g)
 import models
 import pdf_reports
 from pdf_reports import (
@@ -24,8 +24,102 @@ from pdf_reports import (
 )
 
 
-app = Flask(__name__)
-app.secret_key = 'grid-accounting-local-use-only'
+_FROZEN = getattr(sys, 'frozen', False)
+_BUNDLE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+app = Flask(__name__, template_folder=os.path.join(_BUNDLE_DIR, 'templates'))
+app.secret_key = os.environ.get('GRID_SECRET_KEY') or os.urandom(32).hex()
+
+# ─── Only this program's own pages may drive it ─────────────────────
+# There is no login: whoever can reach the port can work the books. That is
+# the design on one desk or a trusted LAN, but it also meant ANY web page open
+# in the same browser could post into the books (a hidden form aimed at
+# http://127.0.0.1:<port>/...), or reach us through a look-alike domain that
+# resolves to this machine. Two doors shut, nothing else changes:
+#   1. Host: an IP address, localhost, this machine's own name, or a name in
+#      GRID_ALLOWED_HOSTS (comma list). A borrowed domain name is refused.
+#   2. Writes (POST etc.) and the GET routes that act (/open, /close)
+#      must come from our own pages: a browser's Origin / Sec-Fetch-Site /
+#      Referer naming another site is refused. Scripts, the CLI and tests send
+#      none of those and are unaffected.
+import hmac as _hmac
+import secrets as _secrets
+import socket as _socket
+import ipaddress as _ipaddress
+from urllib.parse import urlsplit as _urlsplit
+
+_ACTING_GETS = ('/open', '/close')
+
+
+def _csrf_token():
+    """Per-session CSRF token for state-changing confirmation forms."""
+    tok = session.get('_csrf_token')
+    if not tok:
+        tok = _secrets.token_hex(32)
+        session['_csrf_token'] = tok
+    return tok
+
+
+def _host_name(hostport):
+    h = (hostport or '').strip().lower()
+    if h.startswith('['):
+        return h[1:h.find(']')] if ']' in h else h
+    return h.rsplit(':', 1)[0] if h.count(':') == 1 else h
+
+
+def _allowed_host(name):
+    if not name:
+        return True                     # HTTP/1.0 tool with no Host: not a browser
+    try:
+        _ipaddress.ip_address(name)
+        return True                     # an address cannot be rebound
+    except ValueError:
+        pass
+    if name == 'localhost' or name.endswith('.localhost'):
+        return True
+    me = _socket.gethostname().lower()
+    mine = {me, me.split('.')[0], me.split('.')[0] + '.local'}
+    try:
+        mine.add(_socket.getfqdn().lower())
+    except OSError:
+        pass
+    extra = {x.strip().lower() for x in os.environ.get('GRID_ALLOWED_HOSTS', '').split(',')
+             if x.strip()}
+    return name in mine or name in extra
+
+
+def _foreign_caller():
+    """The browser says this request came from a page that is not ours."""
+    host = (request.host or '').lower()
+    origin = request.headers.get('Origin')
+    if origin is not None:
+        return origin == 'null' or _urlsplit(origin).netloc.lower() != host
+    site = request.headers.get('Sec-Fetch-Site')
+    if site is not None:
+        return site not in ('same-origin', 'none')
+    ref = request.headers.get('Referer')
+    if ref:
+        return _urlsplit(ref).netloc.lower() != host
+    return False
+
+
+@app.before_request
+def _same_site_only():
+    if not _allowed_host(_host_name(request.host)):
+        return ('GridTRX answers to its own address only (this machine\'s IP or '
+                'name). Add the name to GRID_ALLOWED_HOSTS to use it.'), 403
+    acting = (request.method not in ('GET', 'HEAD', 'OPTIONS') or
+              request.path in _ACTING_GETS)
+    if acting and _foreign_caller():
+        return ('Refused: this request came from another web page, not from '
+                'GridTRX. Nothing was changed.'), 403
+
+@app.before_request
+def _act_as_operator():
+    """v189 — the browser is the PERSON at this machine: the install's
+    "signs as" name (Library). Every change made through these pages is
+    stamped with that person, never with what a page or caller claims."""
+    name, _ini = current_operator()
+    models.act_as(name, models.ROLE_HUMAN, 'web')
 
 # ─── Config: where client files live ────────────────────────────────
 
@@ -33,9 +127,35 @@ CONFIG_FILE = None  # Set at startup
 
 def get_config_path():
     """Config file lives next to the program (GRID_CONFIG overrides it — for a
-    second install, or a test run that must not touch the real one)."""
-    return os.environ.get('GRID_CONFIG') or os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), 'grid.json')
+    second install, or a test run that must not touch the real one).
+    When packaged as a single-file desktop binary (PyInstaller), write beside
+    the executable rather than the temporary unpack directory."""
+    if os.environ.get('GRID_CONFIG'):
+        return os.environ['GRID_CONFIG']
+    base = os.path.dirname(os.path.abspath(sys.executable)) if _FROZEN else os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(base, 'grid.json')
+
+
+def _ai_setup_info(workspace_dir=''):
+    """Build ready-to-paste Claude Desktop / MCP config JSON + 1-line prompt."""
+    ws = workspace_dir or get_library_path() or (
+        os.path.dirname(os.path.dirname(models.get_db_path())) if models.get_db_path() else os.path.expanduser('~/GridTRX-Books')
+    )
+    mcp_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'mcp_server.py')
+    cfg = {
+        'mcpServers': {
+            'gridtrx': {
+                'command': sys.executable if not _FROZEN else 'python3',
+                'args': [mcp_path],
+                'env': {'GRIDTRX_WORKSPACE': ws},
+            }
+        }
+    }
+    return {
+        'config_json': json.dumps(cfg, indent=2),
+        'prompt': 'Read SKILL.md and do my books.',
+        'workspace': ws,
+    }
 
 def load_config():
     path = get_config_path()
@@ -101,6 +221,10 @@ def load_company_info():
     if models.get_db_path():
       try:
         g.company_name = models.get_meta('company_name', '')
+        try:
+            g.who = models.current_actor()
+        except ValueError as e:
+            g.who = {'initials': '??', 'name': str(e), 'id': ''}
         fye = models.get_meta('fiscal_year_end', '')  # MM-DD
         fy_year = models.get_meta('fiscal_year', '')   # YYYY
         # Format as "31 Dec 2025"
@@ -128,7 +252,7 @@ def load_company_info():
             g.proof_cents = 0
         else:
             g.unmapped_count = _count_unmapped_accounts()
-            # LAP PROOF line: the trial-balance tie as an always-visible zero.
+            # PROOF line: the trial-balance tie as an always-visible zero.
             # Sum of ALL line amounts must be 0 — anything else is a red flag.
             # models.proof_cents() reuses the cached whole-book balances the
             # badge above just asked for, so the header costs one scan per
@@ -222,6 +346,9 @@ def _count_unmapped_accounts():
 def money_filter(cents):
     return models.fmt_amount(cents)
 
+# The lead-sheet editor (templates/_classify.html) rides on every page.
+app.jinja_env.globals['LEADSHEET_MAX'] = models.LEADSHEET_MAX
+
 @app.template_filter('money_plain')
 def money_plain_filter(cents):
     return models.fmt_amount_plain(cents)
@@ -236,7 +363,7 @@ def money_cr_filter(cents):
 
 @app.template_filter('signoff')
 def signoff_filter(stamp):
-    """'CW 2026-07-30' → 'CW 30-Jul-26'. Stored ISO (sortable, unambiguous),
+    """'AB 2026-07-30' → 'AB 30-Jul-26'. Stored ISO (sortable, unambiguous),
     shown short — who signed AND when, at a glance."""
     s = str(stamp or '').strip()
     if not s:
@@ -270,7 +397,31 @@ def library():
     clients = list_client_books() if lib_path else []
     op_name, op_init = current_operator()
     return render_template('library.html', clients=clients, library_path=lib_path,
-                           operator_name=op_name, operator_initials=op_init)
+                           operator_name=op_name, operator_initials=op_init,
+                           ai_setup=_ai_setup_info(lib_path))
+
+@app.route('/library/demo', methods=['POST'])
+def demo_books():
+    """One-click demo books: builds (or opens) a realistic sample company so a
+    first-time user sees live statements, ledgers, and invoices in 5 seconds."""
+    if models.get_db_path():
+        flash('Another client\'s books are already open — use ✕ Close to Library first.', 'error')
+        return redirect(url_for('library'))
+    cfg = load_config()
+    lib = cfg.get('library_path', '').strip()
+    if not lib:
+        lib = os.path.expanduser('~/GridTRX-Books')
+        os.makedirs(lib, exist_ok=True)
+        cfg['library_path'] = lib
+        save_config(cfg)
+    demo_dir = os.path.join(lib, 'DemoBooks-2026')
+    db_path = os.path.join(demo_dir, 'books.db')
+    if not os.path.exists(db_path):
+        os.makedirs(demo_dir, exist_ok=True)
+        models.create_demo_books(db_path)
+        models.set_db_path(None)
+        flash('Created Demo Books (Apex Advisory Studio) — explore BS, IS, Ledgers, and Invoices.', 'success')
+    return redirect(url_for('open_client', path=db_path))
 
 @app.route('/library/set-path', methods=['POST'])
 def set_library_path():
@@ -318,7 +469,27 @@ def new_client():
         return redirect(url_for('library'))
     
     os.makedirs(client_dir)
-    models.create_starter_books(db_path, name, working_year=int(year))
+    tax_preset = (request.form.get('tax_preset', 'none') or 'none').strip().lower()
+    custom_tax = None
+    if tax_preset == 'custom':
+        tc_code = request.form.get('tax_code', '').strip().upper()
+        tc_rate = request.form.get('tax_rate', '').strip()
+        tc_acct = request.form.get('tax_account', '').strip().upper()
+        if tc_code and tc_rate:
+            custom_tax = {
+                'code': tc_code,
+                'description': request.form.get('tax_desc', '').strip() or f"{tc_code} {tc_rate}%",
+                'rate': tc_rate,
+                'account': tc_acct or 'TAX.OUT',
+            }
+    try:
+        models.create_starter_books(db_path, name, working_year=int(year),
+                                    tax_preset=tax_preset, custom_tax=custom_tax)
+    except ValueError as e:
+        models.set_db_path(None)
+        shutil.rmtree(client_dir, ignore_errors=True)
+        flash(str(e), 'error')
+        return redirect(url_for('library'))
     
     # Save as last opened
     cfg = load_config()
@@ -335,7 +506,7 @@ def new_client():
 #   • held by a live session on this machine → close that session properly
 #   • held by another machine (incl. a lock a file-sync copied in) → clear it
 #   • a different client is open in THIS window        → close it, open this
-# LAP programs behaved this way; the hard lock-out was ours, and it was wrong.
+# The lock screen shows who holds the file and lets the operator resolve it.
 
 def _lock_screen(path, e=None, switch_from=None):
     """Render the one screen. `e` is a models.BooksLocked; `switch_from` is the
@@ -359,7 +530,8 @@ def _lock_screen(path, e=None, switch_from=None):
             'holder': f"{e.prog} · PID {e.pid} · {e.host} · since {e.started}",
         }
     return render_template('locked.html', path=path, client=_client_label(path),
-                           lock_file=(e.lock_path if e else ''), **view)
+                           lock_file=(e.lock_path if e else ''),
+                           csrf_token=_csrf_token(), **view)
 
 def _client_label(path):
     """The client's name as the library shows it — the folder, not 'books.db'."""
@@ -390,18 +562,17 @@ def _handoff(e):
         time.sleep(0.2)
     return not os.path.exists(e.lock_path)
 
-# ─── Procedures (v133) — LAP-style: one menu, whole jobs ──────
-# The firm's own LAP procedure library was mostly this — a job
-# you do enough times to get sick of assembling by hand, written down once.
+# ─── Procedures — one menu, whole report assemblies ────────────────
+# Repeatable report packages written down once — the same reports, the same
+# order, every time.
 #
 # It is NOT a scripting layer and must not become one. Judgement does not run:
 # deciding what a suspense row is stays a person's work. What lives here is the
 # assembly — the same reports, the same order, every time.
 #
-# The ONE thing each procedure must ask is the date. the legacy print job printed the
-# CURRENT year and nothing else, so reprinting an earlier year meant editing the
-# procedure. Every procedure here is asked for its as-of date and offered the
-# working year-end as the default, never forced to it.
+# The ONE thing each procedure must ask is the date. Every procedure here asks
+# for its as-of date and offers the working year-end as the default, never
+# forcing it.
 
 _BALANCE_REPORTS = {'BS'}
 
@@ -495,13 +666,14 @@ def run_procedure(key):
                      as_attachment=True, download_name=filename)
 
 
+# ─── Tools page ────────────────────────────────────────────────────
+
 @app.route('/tools')
 def tools_page():
     """File-level utilities. Settings is what the CLIENT is; this is what you can
     DO to a file. Keeping them apart stops the client's own properties being
     buried among maintenance jobs."""
     return render_template('tools.html')
-
 
 
 @app.route('/check')
@@ -585,7 +757,7 @@ def _column_slots(cfg, report_id, items, all_items):
     """Turn a saved columns_<id> config into up to six built columns.
 
     'A' is the ordinary net balance for a period. 'D' and 'C' are FLOWS — one
-    side of each account rather than the net (LAP doctrine: the debit side of AR is
+    side of each account rather than the net (the debit side of AR is
     sales by customer, the credit side of AP is purchases by supplier). Both
     ripple up the total-to chain exactly as a net balance does."""
     def carg(k, d=''):
@@ -608,7 +780,7 @@ def _column_slots(cfg, report_id, items, all_items):
         elif ctype == 'pct_acct':
             # Common-size: every line as a percentage of ONE account for the same
             # period — expenses against revenue, the column that makes a big year
-            # and a small year comparable. LAP's [% of Account].
+            # and a small year comparable (% of Account).
             acct = (carg(f'c{i}_acct', '') or '').strip().upper()
             data = models.compute_report_column(report_id, date_from=begin or None,
                                                 date_to=end or None,
@@ -645,15 +817,27 @@ def _has_custom_columns(cfg):
                for i in range(1, 7))
 
 
-@app.route('/open')
+@app.route('/open', methods=['GET', 'POST'])
 def open_client():
-    """Open a specific client's books."""
-    path = request.args.get('path', '')
+    """Open a specific client's books.
+
+    Force-clearing a lock or switching away from open books requires POST with
+    a valid per-session CSRF token from the lock screen — never a bare GET."""
+    if request.method == 'GET' and request.args.get('force') == '1':
+        return ('Refused: force-opening or switching books requires POST from '
+                'the GridTRX lock screen.'), 405
+    path = (request.form.get('path') if request.method == 'POST'
+            else request.args.get('path', '')) or ''
     if not path or not os.path.exists(path):
         flash('File not found.', 'error')
         return redirect(url_for('library'))
-    # Set only by the F3 door on the lock screen — never by an ordinary open.
-    force = request.args.get('force') == '1'
+    force = (request.method == 'POST' and request.form.get('force') == '1')
+    if force:
+        expected = session.get('_csrf_token') or ''
+        supplied = request.form.get('csrf_token') or ''
+        if not expected or not _hmac.compare_digest(expected, supplied):
+            return ('Refused: missing or invalid CSRF token on force open. '
+                    'Return to the lock screen and try again.'), 403
 
     # v114 — ONE CLIENT, ONE SET OF BOOKS. Refuse to switch out from under an
     # open window; switching is an explicit Close → Open, never an ambient side
@@ -712,23 +896,18 @@ def close_books():
     save_config(cfg)
     return redirect(url_for('library'))
 
-# ─── Lifecycle: one formal close, the DOS way ───────────────────────
-# LAP made you close the data file before leaving. A browser cannot
-# refuse its own X — no web page can — so we invert it: the X performs the
-# formal close instead of being blocked by it, and the window and the server
-# live and die together. Nothing can be left half-open.
+# ─── Lifecycle: one formal close ────────────────────────────────────
+# A browser cannot refuse its own window X — no web page can — so we invert it:
+# the X performs the formal close instead of being blocked by it, and the window
+# and the server live and die together. Nothing can be left half-open.
 
 WINDOW_GRACE  = 6.0     # a window said goodbye — wait this long for another
 BOOT_DEADLINE = 90.0    # a window never appeared at all — don't run forever
 
-# v116 — a BACKGROUNDED window is not an absent one. At 5 minutes this closed
-# Grid whenever the operator worked in another application for a while: EVERY
-# modern browser (Firefox, Chromium-family, Safari alike) throttles timers in
-# hidden tabs and windows, so the heartbeat stops arriving even though the window
-# is sitting right there. Grid then did exactly what it was told and shut itself
-# down — which read as "Grid-XB closed Grid". It did not: they listen on 5000 and
-# 5001 and never meet. The authoritative "the window is gone" signal is the
-# pagehide beacon, which fires on a real close. This is only the backstop for a
+# A backgrounded window is not an absent one. Modern browsers throttle timers
+# in hidden tabs and windows, so the heartbeat can pause while the window is
+# still open. The authoritative "the window is gone" signal is the pagehide
+# beacon, which fires on a real close. This timeout is only the backstop for a
 # browser that CRASHED and never got to say goodbye, so it can afford to be long
 # — and relaunching just hands back a window on this same instance.
 IDLE_QUIT     = 1800.0  # 30 min of total silence = the browser died
@@ -821,13 +1000,13 @@ def api_window_gone():
 
 @app.route('/api/quit', methods=['POST'])
 def api_quit():
-    """The red Close link — the formal close, all the way out."""
+    """The red Close link — formal close and server shutdown."""
     _begin_shutdown('closed by the operator')
     return jsonify({'ok': True})
 
 def _formal_close(reason):
     """Everything a clean exit owes the books: fold the WAL into the .db (so
-    the Box-synced file is complete at rest), release the single-instance lock,
+    the single .db file is complete at rest), release the single-instance lock,
     forget the file so the next launch starts at the library."""
     try:
         if models.DB_PATH:
@@ -1234,12 +1413,13 @@ def report_view(report_id):
     _elapsed = (_time.time() - _t0) * 1000
     app.logger.info(f'Report {report_id} data computed in {_elapsed:.0f}ms')
     
-    # GIFI mapping data for BS/IS reports
+    # GIFI codes — on every report (v180), like the lead-sheet marks: a code
+    # belongs to the account wherever it appears, and a subledger customer
+    # appears on no statement at all.
     gifi_map = {}
-    if report['name'] in ('BS', 'IS'):
-        with models.get_db() as db:
-            for r in db.execute("SELECT id, gifi_code FROM accounts WHERE gifi_code != ''"):
-                gifi_map[r['id']] = r['gifi_code']
+    with models.get_db() as db:
+        for r in db.execute("SELECT id, gifi_code FROM accounts WHERE gifi_code != ''"):
+            gifi_map[r['id']] = r['gifi_code']
 
     # Lead-sheet marks — on every report, because an account belongs to a lead
     # wherever it appears (the working-paper index, not a tax mapping).
@@ -1253,9 +1433,7 @@ def report_view(report_id):
                          columns=columns, all_columns=all_columns, cfg=cfg,
                          company=company, hide_zero=hide_zero, show_setup=show_setup,
                          gifi_map=gifi_map, gifi_codes=models.GIFI_CODES,
-                         sublink_ids=sublink_ids, ls_map=ls_map, show_ls=True,
-                         ls_max=models.LEADSHEET_MAX,
-                         show_gifi=(report['name'] in ('BS', 'IS')))
+                         sublink_ids=sublink_ids, ls_map=ls_map)
 
 @app.route('/report/<int:report_id>/print')
 def report_print(report_id):
@@ -1280,7 +1458,7 @@ def report_print(report_id):
                 if entries or not hide_zero:
                     ledger_data.append({
                         'name': it['acct_name'],
-                        'desc': it['description'] or it['acct_desc'] or it['acct_name'],
+                        'desc': it['description'] or it['acct_desc'] or '',
                         'entries': entries
                     })
         return render_template('print_ledger.html', report=report, company=company,
@@ -1400,7 +1578,7 @@ def report_csv(report_id):
     w = csv.writer(buf)
     w.writerow(['Description', 'Account', 'Type', 'Balance'])
     for item, bal in col_data:
-        desc = item.get('description') or item.get('acct_desc') or item.get('acct_name', '')
+        desc = item.get('description') or item.get('acct_desc') or ''
         name = item.get('acct_name', '')
         itype = item.get('item_type', '')
         if itype in ('label', 'separator'):
@@ -1654,7 +1832,7 @@ def _multicol_pdf(report, company, columns, row_data, mode, num_months):
             y -= line_h
             continue
         
-        desc = item.get('description') or item.get('acct_desc') or item.get('acct_name') or ''
+        desc = item.get('description') or item.get('acct_desc') or ''
         is_total = itype == 'total'
         fn = font_b if is_total else font
         
@@ -1722,11 +1900,9 @@ def api_add_report_item(report_id):
             else:
                 account_id = acct['id']
                 # Update the existing account's normal_balance and description
-                # in case the user is correcting a previous mistake
-                with models.get_db() as db:
-                    db.execute("UPDATE accounts SET normal_balance=? WHERE id=?", (nb, acct['id']))
-                    if description:
-                        db.execute("UPDATE accounts SET description=? WHERE id=?", (description, acct['id']))
+                # in case the user is correcting a previous mistake (logged, v197)
+                models.update_account(acct['id'], normal_balance=nb,
+                                      description=description or None)
         
         position = after_pos + 5 if after_pos else None
         
@@ -1881,13 +2057,11 @@ def api_flip_sign():
     try:
         data = request.get_json()
         account_id = int(data.get('account_id', 0))
-        with models.get_db() as db:
-            acct = db.execute("SELECT id, name, normal_balance FROM accounts WHERE id=?",
-                              (account_id,)).fetchone()
-            if not acct:
-                return jsonify({'ok': False, 'error': 'Account not found'})
-            new_nb = 'C' if acct['normal_balance'] == 'D' else 'D'
-            db.execute("UPDATE accounts SET normal_balance=? WHERE id=?", (new_nb, account_id))
+        acct = models.get_account(account_id)
+        if not acct:
+            return jsonify({'ok': False, 'error': 'Account not found'})
+        new_nb = 'C' if acct['normal_balance'] == 'D' else 'D'
+        models.update_account(account_id, normal_balance=new_nb)
         return jsonify({'ok': True, 'name': acct['name'], 'old': acct['normal_balance'], 'new': new_nb})
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)})
@@ -1899,21 +2073,27 @@ def api_set_gifi():
     try:
         data = request.get_json()
         account_id = int(data.get('account_id', 0))
-        gifi_code = data.get('gifi_code', '').strip()
-        if gifi_code and gifi_code not in models.GIFI_CODES:
-            return jsonify({'ok': False, 'error': f'Invalid GIFI code: {gifi_code}'})
-        with models.get_db() as db:
-            db.execute("UPDATE accounts SET gifi_code = ? WHERE id = ?", (gifi_code, account_id))
-        desc = models.GIFI_CODES.get(gifi_code, '') if gifi_code else ''
-        return jsonify({'ok': True, 'gifi_code': gifi_code, 'description': desc})
+        # ONE checker: models.set_gifi validates and writes. This route used
+        # to carry its own copy of the rule and its own UPDATE, so the web
+        # door and the MCP/CLI door could drift apart.
+        code = models.set_gifi(None, data.get('gifi_code', ''),
+                               account_id=account_id)
+        acct = models.get_account(account_id)
+        alt = acct['gifi_code_else'] or ''
+        return jsonify({'ok': True, 'gifi_code': code, 'gifi_code_else': alt,
+                        'description': models.GIFI_CODES.get(code, '') if code else '',
+                        'else_description': models.GIFI_CODES.get(alt, '') if alt else ''})
     except Exception as e:
         return jsonify({'ok': False, 'error': str(e)})
 
 
 @app.route('/api/gifi/codes')
 def api_gifi_codes():
-    """Return all GIFI codes as JSON for the dropdown."""
-    return jsonify([{'code': k, 'desc': v} for k, v in sorted(models.GIFI_CODES.items())])
+    """The CRA's GIFI list (RC4088, gifi.py) for the dropdown, without the
+    CRA totals, which no account may carry (models.validate_gifi)."""
+    import gifi as _g
+    return jsonify([{'code': k, 'desc': v} for k, v in sorted(models.GIFI_CODES.items())
+                    if k not in _g.TOTALS])
 
 
 @app.route('/api/report/<int:report_id>/description', methods=['POST'])
@@ -2083,6 +2263,13 @@ def account_ledger(account_id):
     fy = models.get_meta('fiscal_year', '')
     default_prefix = f"{fy[-2:]}AJE" if fy else 'AJE'
 
+    # v188 — pinned balances, in display sign, keyed by the line they sit on.
+    # A 'gone' pin has no row to sit on; it is listed in the strip instead.
+    all_pins = [_pin_display(p, sign) for p in models.get_pins(account_id)]
+    pins = {p['line_id']: p for p in all_pins if p['status'] != models.PIN_GONE}
+    pins_off = [p for p in all_pins if p['status'] != models.PIN_OK]
+    pins_gone = [p for p in all_pins if p['status'] == models.PIN_GONE]
+
     return render_template('ledger.html', account=account, entries=entries,
                          balance=balance, date_from=date_from, date_to=date_to,
                          company=company, today=date.today().isoformat(),
@@ -2102,7 +2289,8 @@ def account_ledger(account_id):
                          is_aje_journal=is_aje_journal, home_report=home_report,
                          aje_view=aje_view, aje_entries=aje_entries,
                          aje_next_ref=(models.next_aje_ref(account_id)
-                                       if is_aje_journal else ''))
+                                       if is_aje_journal else ''),
+                         pins=pins, pins_off=pins_off, pins_gone=pins_gone)
 
 # ─── Adjusting entries ─────────────────────────────────────────────
 # One door for AJEs, the same way opening balances got one: the operator states
@@ -2366,10 +2554,19 @@ def edit_transaction(txn_id):
     from_account = models.get_account(int(from_account_id)) if from_account_id else None
     from_report = models.get_report(int(from_report_id)) if from_report_id else None
     
+    can_invoice = False
+    try:
+        models.build_invoice_data(txn_id)
+        can_invoice = True
+    except ValueError:
+        pass
     return render_template('edit_transaction.html', txn=txn, lines=lines,
                          accounts=accounts, company=company, return_to=return_to,
                          from_account=from_account, from_report=from_report,
-                         is_opening=models.is_opening_txn(txn_id))
+                         is_opening=models.is_opening_txn(txn_id),
+                         can_invoice=can_invoice,
+                         authors=models.txn_authors(txn_id),
+                         history=models.get_audit(limit=50, txn_id=txn_id))
 
 # ─── Delete Transaction ────────────────────────────────────────────
 
@@ -2421,15 +2618,15 @@ def api_gst_split(txn_id):
         if lock and txn['date'] <= lock:
             return jsonify({'ok': False, 'error': f'Transaction is locked (before {lock})'})
         
-        # Load configurable rate and accounts
-        rate_num = int(models.get_meta('gst_rate_num', '5'))
-        rate_den = int(models.get_meta('gst_rate_den', '105'))
-        
+        # v186: the rate and the tax account come from the GST code (Options),
+        # the same tax code the rules use. One rate, one calculation.
+        code = models.gst_code()
+        if not code:
+            return jsonify({'ok': False, 'error': 'No GST code: add one under Rules → Tax codes '
+                            'and pick it in Options → Sales tax.'})
         if split_type == 'purchase':
-            gst_acct_name = models.get_meta('f8_tax_acct', 'GST.IN')
             post_acct_name = models.get_meta('f8_post_acct', '')
         else:
-            gst_acct_name = models.get_meta('f9_tax_acct', 'GST.OUT')
             post_acct_name = models.get_meta('f9_post_acct', '')
         
         # Figure out which line is the bank (the account we're viewing) and which is the cross
@@ -2446,10 +2643,11 @@ def api_gst_split(txn_id):
             bank_line = lines[0]
             cross_line = lines[1]
         
-        # Calculate tax from gross: tax = gross * rate_num / rate_den
-        gross = abs(cross_line['amount'])  # in cents
-        tax = round(gross * rate_num / rate_den)
-        net = gross - tax
+        gross = abs(cross_line['amount'])  # in cents, tax-inclusive
+        sp = models.tax_split(gross, code, 'paid' if split_type == 'purchase' else 'collected')
+        if not sp:
+            return jsonify({'ok': False, 'error': f'GST code {code} carries no tax (0%).'})
+        tax, net, gst_acct_name = sp['tax'], sp['net'], sp['tax_account']
         
         # Resolve accounts
         gst_acct = models.get_account_by_name(gst_acct_name)
@@ -2526,7 +2724,7 @@ def reconcile_view(account_id):
     outstanding = [e for e in entries if not e['reconciled'] and e['amount'] != 0]
     cleared = [e for e in entries if e['reconciled'] and e['amount'] != 0]
 
-    # LAP continuity checks:
+    # Statement continuity checks:
     # (1) statement OPENING must equal the cleared balance BEFORE this session —
     #     otherwise the previous reconciliation is incomplete or a statement is
     #     missing. (2) when done, cleared balance equals the statement CLOSING.
@@ -2548,7 +2746,7 @@ def reconcile_view(account_id):
 
 @app.route('/account/<int:account_id>/history')
 def account_history_view(account_id):
-    """LAP-style account History view: month × debit/credit/net/balance grid."""
+    """Account History view: month × debit/credit/net/balance grid."""
     if not models.get_db_path():
         return redirect(url_for('library'))
     account = models.get_account(account_id)
@@ -2568,7 +2766,7 @@ def account_history_view(account_id):
 
 def current_operator():
     """Per-INSTALL identity (machine-local config, not the books): the human at
-    this machine. 'Cam Ware' → CW; another machine set to 'Brian W' stamps BW."""
+    this machine. 'Jane Doe' → JD; another machine set to 'Alex S' stamps AS."""
     name = (load_config().get('operator_name') or '').strip()
     initials = ''.join(w[0] for w in name.split() if w)[:3].upper()
     return name, initials
@@ -2801,6 +2999,17 @@ def leadsheets_page():
     return render_template('leadsheets.html', company=company,
                            sheets=models.leadsheet_index(), sheet=None)
 
+@app.route('/chart')
+def chart_page():
+    """v180 — the Chart: every account's lead sheet and GIFI code on one
+    screen, both a click to change (templates/_classify.html), including the
+    accounts no statement shows."""
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    company = models.get_meta('company_name', 'My Books')
+    return render_template('chart.html', company=company,
+                           chart=models.chart_classification())
+
 @app.route('/leadsheet/<code>')
 def leadsheet_page(code):
     if not models.get_db_path():
@@ -2842,6 +3051,48 @@ def api_doc_toggle(line_id):
     new_val = models.toggle_doc_on_file(line_id)
     return jsonify({'ok': True, 'doc_on_file': new_val})
 
+# ─── Pinned balances (v188) ─────────────────────────────────────────
+# A sticky note on one line's running balance. The browser speaks the
+# account's DISPLAY sign; models stores raw (+Dr/-Cr), so flip at the door.
+
+def _pin_sign(line_id):
+    with models.get_db() as db:
+        r = db.execute("""SELECT a.normal_balance FROM lines l JOIN accounts a
+                          ON a.id = l.account_id WHERE l.id=?""", (line_id,)).fetchone()
+    return 1 if not r or r['normal_balance'] == 'D' else -1
+
+def _pin_display(p, sign):
+    return {**p, 'pinned': p['pinned'] * sign,
+            'current': None if p['current'] is None else p['current'] * sign,
+            'diff': None if p['diff'] is None else p['diff'] * sign}
+
+@app.route('/api/pin', methods=['POST'])
+def api_pin():
+    """Add or update the pin on a line. Blank amount = the running balance
+    as it stands now."""
+    data = request.get_json(silent=True) or {}
+    try:
+        line_id = int(data.get('line_id'))
+    except (TypeError, ValueError):
+        return jsonify({'ok': False, 'error': 'No line given.'})
+    sign = _pin_sign(line_id)
+    raw = (str(data.get('amount') or '')).strip()
+    try:
+        amount = models.parse_amount(raw) * sign if raw else None
+        memo = data.get('memo')
+        p = models.pin_balance(line_id, amount, None if memo is None else str(memo))
+    except ValueError as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    return jsonify({'ok': True, 'pin': _pin_display(p, sign)})
+
+@app.route('/api/pin/<int:pin_id>/delete', methods=['POST'])
+def api_unpin(pin_id):
+    try:
+        models.unpin(pin_id)
+    except ValueError as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    return jsonify({'ok': True})
+
 # ─── Trial Balance ──────────────────────────────────────────────────
 
 @app.route('/trial-balance')
@@ -2867,9 +3118,10 @@ def search():
         return redirect(url_for('library'))
     query = request.args.get('q', '')
     results = models.search_transactions(query) if query else []
+    total = models.search_count(query) if query else 0
     company = models.get_meta('company_name', 'My Books')
     return render_template('search.html', query=query, results=results,
-                         company=company)
+                         total=total, company=company)
 
 # ─── Account Management ────────────────────────────────────────────
 
@@ -2931,25 +3183,26 @@ def settings():
         # Global Options + System Fiscal Year go through the guarded model
         # writer as ONE set — it refuses rather than half-writing a fiscal year.
         try:
-            models.set_fiscal_settings(
+            res = models.set_fiscal_settings(
                 company_name=request.form.get('company_name', ''),
                 working_ye=request.form.get('working_ye', ''),
                 ceiling_mode=request.form.get('fy_ceiling_mode') or None,
-                lock_date=request.form.get('lock_date', ''))
+                lock_date=request.form.get('lock_date', ''),
+                reopen=bool(request.form.get('reopen_lock')), via='web')
         except ValueError as e:
             flash(str(e), 'error')
             return redirect(url_for('settings'))
         # F8/F9 GST split settings
-        models.set_meta('gst_rate_num', request.form.get('gst_rate_num', '5'))
-        models.set_meta('gst_rate_den', request.form.get('gst_rate_den', '105'))
-        models.set_meta('f8_tax_acct', request.form.get('f8_tax_acct', 'GST.IN'))
+        if request.form.get('gst_code', '') and models.get_tax_code(request.form['gst_code']):
+            models.set_meta('gst_code', models.get_tax_code(request.form['gst_code'])['id'])
         models.set_meta('f8_post_acct', request.form.get('f8_post_acct', ''))
-        models.set_meta('f9_tax_acct', request.form.get('f9_tax_acct', 'GST.OUT'))
         models.set_meta('f9_post_acct', request.form.get('f9_post_acct', ''))
         # Stripe procedure settings
         models.set_meta('stripe_fee_acct', request.form.get('stripe_fee_acct', 'EX.CC'))
         models.set_meta('stripe_ar_report', request.form.get('stripe_ar_report', ''))
         flash('Settings saved', 'success')
+        if res.get('pins_off'):
+            flash(models.pins_off_warning(res['pins_off']), 'warning')
         return redirect(url_for('settings'))
     company = models.get_meta('company_name', 'My Books')
     fye = models.get_meta('fiscal_year_end', '12-31')
@@ -2968,11 +3221,9 @@ def settings():
     cy_blocked = bool(anchor and latest_txn and latest_txn > cy_ceiling)
     cy_blocked_n = models.transactions_after(cy_ceiling) if cy_blocked else 0
     # F8/F9 settings
-    gst_rate_num = models.get_meta('gst_rate_num', '5')
-    gst_rate_den = models.get_meta('gst_rate_den', '105')
-    f8_tax_acct = models.get_meta('f8_tax_acct', 'GST.IN')
+    gst_code = models.gst_code()
+    tax_codes = models.get_tax_codes()
     f8_post_acct = models.get_meta('f8_post_acct', '')
-    f9_tax_acct = models.get_meta('f9_tax_acct', 'GST.OUT')
     f9_post_acct = models.get_meta('f9_post_acct', '')
     # Stripe settings
     stripe_fee_acct = models.get_meta('stripe_fee_acct', 'EX.CC')
@@ -2982,16 +3233,203 @@ def settings():
     fy_ceiling = models.fiscal_ceiling()
     return render_template('settings.html', company=company, fye=fye, fy_year=fy_year,
                          lock_date=lock_date, db_path=db_path,
-                         gst_rate_num=gst_rate_num, gst_rate_den=gst_rate_den,
-                         f8_tax_acct=f8_tax_acct, f8_post_acct=f8_post_acct,
-                         f9_tax_acct=f9_tax_acct, f9_post_acct=f9_post_acct,
+                         gst_code=gst_code, tax_codes=tax_codes,
+                         f8_post_acct=f8_post_acct, f9_post_acct=f9_post_acct,
                          stripe_fee_acct=stripe_fee_acct, stripe_ar_report=stripe_ar_report,
                          accounts=accounts, reports=reports, fy_ceiling=fy_ceiling,
                          working_ye=working_ye, ceiling_mode=ceiling_mode,
                          cy_ceiling=cy_ceiling, next_ceiling=next_ceiling,
                          latest_txn=latest_txn, cy_blocked=cy_blocked,
                          cy_blocked_n=cy_blocked_n, anchor=anchor,
-                         backups=models.list_backups(), backup_keep=models.BACKUP_KEEP)
+                         backups=models.list_backups(), backup_keep=models.BACKUP_KEEP,
+                         users=models.get_users(include_retired=True), me=_g.get("who"),
+                         ai_setup=_ai_setup_info())
+
+# ─── GUI Invoicing (manual create, PDF download, email copy) ────────
+
+@app.route('/invoices')
+def invoices_page():
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    inv_settings = models.get_invoice_settings()
+    all_accts = models.get_accounts()
+    # Existing AR / contact customer accounts
+    customers = []
+    seen = set()
+    for a in all_accts:
+        if a['account_type'] != 'posting':
+            continue
+        up = a['name'].upper()
+        if up == 'AR' or up.startswith('AR.'):
+            customers.append(models.get_contact(a['name']))
+            seen.add(a['name'].upper())
+    for c in models.list_contacts():
+        if c['account'].upper() not in seen:
+            customers.append(c)
+            seen.add(c['account'].upper())
+    rev_accounts = [a for a in all_accts if a['account_type'] == 'posting' and (
+        a['name'].upper().startswith(('REV', 'INC', 'SALES')) or a['normal_balance'] == 'C')]
+    if not rev_accounts:
+        rev_accounts = [a for a in all_accts if a['account_type'] == 'posting']
+    default_rev = 'REV.SVC' if any(a['name'] == 'REV.SVC' for a in rev_accounts) else (rev_accounts[0]['name'] if rev_accounts else '')
+    tax_codes = models.get_tax_codes()
+    default_tax = models.gst_code()
+    anchor = models.fiscal_anchor()
+    today_str = date.today().isoformat()
+    if anchor and anchor['cy_end'] and today_str > anchor['cy_end']:
+        today_str = anchor['cy_end']
+    created_id = request.args.get('created', type=int)
+    return render_template(
+        'invoices.html',
+        inv_settings=inv_settings,
+        customers=customers,
+        rev_accounts=rev_accounts,
+        default_rev=default_rev,
+        tax_codes=tax_codes,
+        default_tax=default_tax,
+        invoices=models.list_invoices(limit=100),
+        today=today_str,
+        next_inv_num=models._next_invoice_number(),
+        created_id=created_id,
+    )
+
+
+@app.route('/invoices/create', methods=['POST'])
+def create_invoice_route():
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    cust_sel = request.form.get('customer_account', '').strip()
+    descs = request.form.getlist('item_desc[]')
+    accts = request.form.getlist('item_account[]')
+    amts = request.form.getlist('item_amount[]')
+    taxes = request.form.getlist('item_tax[]')
+    items = []
+    for i in range(max(len(descs), len(amts))):
+        d = (descs[i] if i < len(descs) else '').strip()
+        a = (accts[i] if i < len(accts) else '').strip()
+        raw_amt = (amts[i] if i < len(amts) else '').strip()
+        tc = (taxes[i] if i < len(taxes) else '').strip()
+        if not d and not raw_amt:
+            continue
+        try:
+            cents = models.parse_amount(raw_amt)
+        except ValueError as e:
+            flash(f'Line {i + 1}: invalid amount ({e})', 'error')
+            return redirect(url_for('invoices_page'))
+        items.append({'description': d, 'account': a or 'REV.SVC',
+                      'amount_cents': cents, 'tax_code': tc})
+    try:
+        inv = models.create_invoice(
+            customer_account=None if cust_sel == '__new__' else cust_sel,
+            new_customer_name=request.form.get('new_customer_name', '').strip() if cust_sel == '__new__' else None,
+            new_customer_email=request.form.get('new_customer_email', '').strip() if cust_sel == '__new__' else None,
+            new_customer_address=request.form.get('new_customer_address', '').strip() if cust_sel == '__new__' else None,
+            date_str=request.form.get('date', '').strip(),
+            reference=request.form.get('reference', '').strip() or None,
+            items=items,
+            pay_url=request.form.get('pay_url', '').strip() or None,
+            due_date=request.form.get('due_date', '').strip() or None,
+            note=request.form.get('note', '').strip() or None,
+        )
+    except ValueError as e:
+        flash(str(e), 'error')
+        return redirect(url_for('invoices_page'))
+
+    if request.form.get('after') == 'pdf':
+        pdf_bytes = pdf_reports.invoice_pdf(inv)
+        safe = re.sub(r'[^A-Za-z0-9._-]+', '-', inv['invoice_number']).strip('-') or 'invoice'
+        return send_file(io.BytesIO(pdf_bytes), mimetype='application/pdf',
+                         as_attachment=True, download_name=f'INV-{safe}.pdf')
+    flash(f"Invoice {inv['invoice_number']} posted for {inv['customer']['name']} ({inv['total_formatted']}).", 'success')
+    return redirect(url_for('invoices_page', created=inv['txn_id']))
+
+
+@app.route('/invoices/settings', methods=['POST'])
+def invoice_settings_route():
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    try:
+        models.set_invoice_settings(
+            address=request.form.get('address', ''),
+            email=request.form.get('email', ''),
+            tax_number=request.form.get('tax_number', ''),
+            pay_url=request.form.get('pay_url', ''),
+            payment_note=request.form.get('payment_note', ''),
+            terms_days=request.form.get('terms_days', '30'),
+            currency=request.form.get('currency', ''),
+        )
+        flash('Invoice defaults saved.', 'success')
+    except ValueError as e:
+        flash(str(e), 'error')
+    return redirect(url_for('invoices_page'))
+
+
+@app.route('/invoice/<int:txn_id>/pdf')
+def invoice_pdf_route(txn_id):
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    try:
+        inv = models.build_invoice_data(txn_id)
+    except ValueError as e:
+        flash(str(e), 'error')
+        return redirect(url_for('invoices_page'))
+    pdf_bytes = pdf_reports.invoice_pdf(inv)
+    safe = re.sub(r'[^A-Za-z0-9._-]+', '-', inv['invoice_number']).strip('-') or 'invoice'
+    return send_file(io.BytesIO(pdf_bytes), mimetype='application/pdf',
+                     as_attachment=False, download_name=f'INV-{safe}.pdf')
+
+
+@app.route('/api/invoice/<int:txn_id>/draft')
+def api_invoice_draft(txn_id):
+    if not models.get_db_path():
+        return jsonify({'ok': False, 'error': 'No books open'})
+    try:
+        inv = models.build_invoice_data(txn_id)
+    except ValueError as e:
+        return jsonify({'ok': False, 'error': str(e)})
+    return jsonify({
+        'ok': True,
+        'invoice_number': inv['invoice_number'],
+        'total_formatted': inv['total_formatted'],
+        'pay_url': inv['pay_url'],
+        **inv['email_draft'],
+    })
+
+# ─── Users and the audit log (v189) ─────────────────────────────────
+
+@app.route('/users/<uid>/edit-date', methods=['POST'])
+def user_edit_date(uid):
+    try:
+        u = models.set_user_edit_date(uid, request.form.get('edit_date', ''))
+        flash(f"{u['initials']}: edit date {u['edit_date'] or 'cleared (the lock date applies)'}.",
+              'success')
+    except ValueError as e:
+        flash(str(e), 'error')
+    return redirect(url_for('settings') + '#users')
+
+@app.route('/users/<uid>/active', methods=['POST'])
+def user_active(uid):
+    try:
+        u = models.set_user_active(uid, request.form.get('active') == '1')
+        flash(f"{u['initials']} {'reinstated' if u['active'] else 'retired'}.", 'success')
+    except ValueError as e:
+        flash(str(e), 'error')
+    return redirect(url_for('settings') + '#users')
+
+@app.route('/audit')
+def audit_page():
+    """Who did what: the audit log, newest first, filterable."""
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    txn = request.args.get('txn', '').strip()
+    who = request.args.get('who', '').strip().upper()
+    action = request.args.get('action', '').strip()
+    rows = models.get_audit(limit=500, txn_id=int(txn) if txn.isdigit() else None,
+                            initials=who or None, action=action or None)
+    return render_template('audit.html', rows=rows, txn=txn, who=who, action=action,
+                           actions=models.AUDIT_ACTIONS,
+                           users=models.get_users(include_retired=True),
+                           company=models.get_meta('company_name', 'My Books'))
 
 @app.route('/backup-now', methods=['POST'])
 def backup_now():
@@ -3001,6 +3439,28 @@ def backup_now():
         flash(f'Backed up: backups/{os.path.basename(path)}', 'success')
     except Exception as e:
         flash(f'Backup failed: {e}', 'error')
+    return redirect(url_for('settings'))
+
+@app.route('/backup-restore', methods=['POST'])
+def backup_restore():
+    """v182 — Restore a snapshot through models.restore_backup: the current
+    books (with their -wal/-shm) are set aside, the snapshot goes in clean, and
+    the restored books open in the same window."""
+    path = models.get_db_path()
+    if not path:
+        return redirect(url_for('library'))
+    try:
+        r = models.restore_backup(path, request.form.get('snapshot', ''))
+    except ValueError as e:
+        flash(f'Restore refused: {e}', 'error')
+        return redirect(url_for('settings'))
+    try:
+        models.init_db(path)
+    except ValueError as e:
+        flash(f'Restored from {r["from"]}, but the books did not reopen: {e}', 'error')
+        return redirect(url_for('library'))
+    flash(f'Restored from {r["from"]}. The books it replaced are kept in '
+          f'backups/{os.path.basename(r["set_aside"])}/.', 'success')
     return redirect(url_for('settings'))
 
 # ─── CSV Import ──────────────────────────────────────────────────
@@ -3092,14 +3552,14 @@ def _detect_mapping(all_rows):
     best_date_score = 0
     for ci in range(ncols):
         samples = [str(row[ci]).strip() for row in sample_rows if ci < len(row) and str(row[ci]).strip()]
-        score = sum(1 for s in samples if _parse_date(s) is not None)
+        score = sum(1 for s in samples if models.normalize_date(s) is not None)
         if score > best_date_score:
             best_date_score = score
             best_date_col = ci
 
     # ── Header row? Row 0 is data if it parses as a date in the date column ──
     row0 = str(headers[best_date_col]).strip() if best_date_col < ncols else ''
-    has_header = _parse_date(row0) is None
+    has_header = models.normalize_date(row0) is None
     # When row 0 IS data it must be scored too, and the column labels are just
     # positions — the template shows "Col n" with no name.
     if not has_header:
@@ -3107,7 +3567,7 @@ def _detect_mapping(all_rows):
 
     date_samples = [str(row[best_date_col]).strip() for row in sample_rows
                    if best_date_col < len(row) and str(row[best_date_col]).strip()]
-    date_fmt, confidence, detail = _detect_date_format(date_samples)
+    date_fmt, confidence, detail = models.detect_date_format(date_samples)
 
     # ── Amount column ──
     # A column qualifies if most of its non-blank values are numeric. Constant
@@ -3172,18 +3632,18 @@ def _detect_mapping(all_rows):
     date_comparisons = []
     has_ambiguous = False  # only show MDY/DMY columns if there are ambiguous numeric dates
     for raw in date_samples[:10]:
-        parsed_mdy = _parse_date(raw, 'MDY')
-        parsed_dmy = _parse_date(raw, 'DMY')
+        parsed_mdy = models.normalize_date(raw, 'MDY')
+        parsed_dmy = models.normalize_date(raw, 'DMY')
         if parsed_mdy and parsed_dmy and parsed_mdy != parsed_dmy:
             has_ambiguous = True
-        parsed = _parse_date(raw, date_fmt)
+        parsed = models.normalize_date(raw, date_fmt)
         date_comparisons.append({
             'raw': raw, 'parsed': parsed,
             'MDY': parsed_mdy, 'DMY': parsed_dmy,
             'ok': parsed is not None,
         })
 
-    all_parse_ok = sum(1 for raw in date_samples if _parse_date(raw, date_fmt) is not None)
+    all_parse_ok = sum(1 for raw in date_samples if models.normalize_date(raw, date_fmt) is not None)
     all_parse_fail = len(date_samples) - all_parse_ok
 
     data_rows = all_rows[1:] if has_header else all_rows
@@ -3395,7 +3855,7 @@ def csv_import():
                     if idx < 0 or idx >= len(_row): return ''
                     return str(_row[idx]).strip()
                 
-                d = _parse_date(col(col_date), fmt=date_fmt)
+                d = models.normalize_date(col(col_date), fmt=date_fmt)
                 if not d:
                     errors.append(f"Row {line_num}: Invalid date '{col(col_date)}'")
                     continue
@@ -3533,15 +3993,6 @@ def delete_import_batch_route():
         flash(f'Could not delete batch: {e}', 'error')
     return redirect(url_for('csv_import'))
 
-def _parse_date(s, fmt='auto'):
-    """Parse a date string into yyyy-mm-dd format.
-    fmt: 'auto' (guess), 'MDY', 'DMY', 'YMD'.
-    Handles: ISO, slashes, dashes, dots, month names (short/long), spaces, 2/4-digit years."""
-    import re
-    s = str(s).strip().strip('"').strip("'")
-    if not s or s.lower() in ('', 'none', 'nat', 'null'):
-        return None
-
     # Drop a trailing time component — xlsx/xls date cells stringify as
     # "2026-07-28 00:00:00" (and some exports use the ISO "T" separator).
     m = re.match(r'^(.*?)[ T]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?\s*(?:[AaPp]\.?[Mm]\.?)?$', s)
@@ -3620,48 +4071,6 @@ def _parse_date(s, fmt='auto'):
             return _valid(yr, a, b)
     
     return None
-
-def _detect_date_format(date_strings):
-    """Auto-detect date format from sample strings. Returns (fmt, confidence, detail).
-    fmt is only meaningful for ambiguous numeric dates (MDY vs DMY).
-    Month-name and ISO dates are always unambiguous."""
-    import re
-    if not date_strings:
-        return 'MDY', 'low', 'no dates found'
-    
-    # Count how many parse successfully with auto
-    auto_ok = sum(1 for d in date_strings if _parse_date(d, 'auto') is not None)
-    
-    # YMD: year comes first
-    ymd_count = sum(1 for d in date_strings if re.match(r'^\d{4}[/\-.]', str(d)))
-    if ymd_count > len(date_strings) * 0.8:
-        return 'YMD', 'high', f'{ymd_count}/{len(date_strings)} start with 4-digit year'
-    
-    # Month names are unambiguous
-    month_count = sum(1 for d in date_strings if re.search(r'[A-Za-z]{3,}', str(d)))
-    if month_count > len(date_strings) * 0.8:
-        return 'auto', 'high', f'month names detected — dates are unambiguous ({auto_ok}/{len(date_strings)} parsed OK)'
-    
-    # MDY vs DMY: check if first or second component > 12
-    firsts, seconds = [], []
-    for d in date_strings:
-        m = re.match(r'^(\d{1,2})[/\-.](\d{1,2})[/\-.]', str(d))
-        if m:
-            firsts.append(int(m.group(1)))
-            seconds.append(int(m.group(2)))
-    
-    if not firsts:
-        return 'MDY', 'low', 'could not parse date components'
-    
-    first_over_12 = any(v > 12 for v in firsts)
-    second_over_12 = any(v > 12 for v in seconds)
-    
-    if first_over_12 and not second_over_12:
-        return 'DMY', 'high', f'first component goes up to {max(firsts)} (must be day)'
-    if second_over_12 and not first_over_12:
-        return 'MDY', 'high', f'second component goes up to {max(seconds)} (must be day)'
-    
-    return 'MDY', 'ambiguous', 'all values ≤ 12 — could be MDY or DMY. Defaulting to MDY (North American).'
 
 def _read_upload_to_rows(fileobj):
     """Read uploaded file (csv, xlsx, xls) into list of lists of strings."""
@@ -3754,7 +4163,7 @@ def api_quick_entry(account_id):
             return jsonify({'ok': False, 'error': 'Date required'})
         
         # Validate and normalize date
-        parsed_date = _parse_date(date_str)
+        parsed_date = models.normalize_date(date_str)
         if not parsed_date:
             return jsonify({'ok': False, 'error': 'Invalid date format. Use yyyy-mm-dd (e.g. 2025-01-15)'})
         date_str = parsed_date
@@ -3768,7 +4177,7 @@ def api_quick_entry(account_id):
         amount = models.parse_amount(amount_str) if amount_str.strip() else 0
         this_acct = models.get_account(account_id)
 
-        # LAP balance-field entry: type the running BALANCE instead of the
+        # Target balance-field entry: type the running BALANCE instead of the
         # amount and the amount is derived (target − current closing balance,
         # both in the ledger's display sign).
         balance_str = request.form.get('balance', '')
@@ -3777,8 +4186,8 @@ def api_quick_entry(account_id):
             target = models.parse_amount(balance_str)
             amount = target - models.get_account_balance(account_id) * dsign
 
-        # LAP [Next Ref#]: blank reference on an auto-numbered account takes the
-        # counter value; bumped only after the post succeeds (manual refs never bump).
+        # Auto-numbered references [Next Ref#]: blank reference on an auto-numbered
+        # account takes the counter value; bumped only after the post succeeds.
         auto_ref = False
         next_ref = this_acct['next_ref'] if 'next_ref' in this_acct.keys() else 0
         if not reference.strip() and next_ref and next_ref > 0:
@@ -3793,37 +4202,24 @@ def api_quick_entry(account_id):
         # Blank/placeholder entry: date only, no amount, no cross-account
         # Creates a single zero-amount line (memo/separator)
         if amount == 0 and not cross_name:
-            # Memo lines obey the same date fences as real postings
-            lock = models.get_meta('lock_date', '')
-            if lock and date_str <= lock:
-                return jsonify({'ok': False, 'error': f'Date {date_str} is on or before the lock date ({lock}).'})
-            ceiling = models.fiscal_ceiling()
-            if ceiling and date_str > ceiling:
-                return jsonify({'ok': False, 'error': f'Date {date_str} is after the fiscal year end ({ceiling}).'})
-            if not reference or not reference.strip():
-                reference = models.generate_ref()
-            with models.get_db() as db:
-                cur = db.execute("INSERT INTO transactions(date, reference, description) VALUES(?,?,?)",
-                    (date_str, reference, description))
-                txn_id = cur.lastrowid
-                db.execute("INSERT INTO lines(transaction_id, account_id, amount, description, sort_order) VALUES(?,?,0,?,0)",
-                    (txn_id, account_id, description))
+            # v185: through its own door (date fence, no total account)
+            models.add_memo_line(account_id, date_str, reference.strip(), description)
             if auto_ref: models.bump_next_ref(account_id)
             return jsonify({'ok': True})
         
         if gst_split and amount != 0:
             gst_type = request.form.get('gst_type', 'purchase')
             
-            # Load configurable rate and accounts from settings
-            rate_num = int(models.get_meta('gst_rate_num', '5'))
-            rate_den = int(models.get_meta('gst_rate_den', '105'))
-            
-            if gst_type == 'sale':
-                gst_acct_name = models.get_meta('f9_tax_acct', 'GST.OUT')
-                default_post = models.get_meta('f9_post_acct', '')
-            else:
-                gst_acct_name = models.get_meta('f8_tax_acct', 'GST.IN')
-                default_post = models.get_meta('f8_post_acct', '')
+            # v186: rate and tax account from the GST code (Options) = the rules' code
+            code = models.gst_code()
+            if not code:
+                return jsonify({'ok': False, 'error': 'No GST code: add one under Rules → Tax codes '
+                                'and pick it in Options → Sales tax.'})
+            sp = models.tax_split(amount, code, 'collected' if gst_type == 'sale' else 'paid')
+            if not sp:
+                return jsonify({'ok': False, 'error': f'GST code {code} carries no tax (0%).'})
+            gst_acct_name = sp['tax_account']
+            default_post = models.get_meta('f9_post_acct' if gst_type == 'sale' else 'f8_post_acct', '')
             
             # Use the cross-account if provided, otherwise the configured default, otherwise EX.SUSP
             if cross_name:
@@ -3844,8 +4240,7 @@ def api_quick_entry(account_id):
                 return jsonify({'ok': False, 'error': f'Tax account "{gst_acct_name}" not found. Check Options.'})
             
             abs_amt = abs(amount)
-            gst_cents = round(abs_amt * rate_num / rate_den)
-            net_cents = abs_amt - gst_cents
+            gst_cents, net_cents = sp['tax'], sp['net']
             gst_desc = 'GST collected' if gst_type == 'sale' else 'ITCs paid'
             
             if amount < 0:
@@ -3918,8 +4313,9 @@ def api_inline_edit():
         value = data.get('value', '')
         
         with models.get_db() as db:
-            lock = models.get_meta('lock_date', '')
+            lock, words = models.effective_lock(db)
             txn = db.execute("SELECT date FROM transactions WHERE id=?", (txn_id,)).fetchone()
+            before = models.txn_snapshot(db, txn_id)   # v189: for the log
 
             # Opening balances: editable, but only after the operator has been
             # asked. The browser turns this into "are you sure?" and retries.
@@ -3927,7 +4323,7 @@ def api_inline_edit():
                 return jsonify({'ok': False, 'error': models.OPENING_EDIT_WARNING})
 
             # Reconciled lines are settled against a statement — no field of the
-            # transaction may change until they are unreconciled (LAP rule).
+            # transaction may change until they are unreconciled.
             rec = models.reconciled_count(txn_id, db)
             if rec:
                 return jsonify({'ok': False, 'error':
@@ -3935,10 +4331,10 @@ def api_inline_edit():
 
             # For non-date fields: reject if transaction is already locked
             if field != 'date' and lock and txn and txn['date'] <= lock:
-                return jsonify({'ok': False, 'error': f'Transaction is locked (before {lock})'})
+                return jsonify({'ok': False, 'error': f'Transaction is locked (on or before the {words})'})
             
             if field == 'date':
-                parsed = _parse_date(value)
+                parsed = models.normalize_date(value)
                 if not parsed:
                     return jsonify({'ok': False, 'error': 'Invalid date format. Use yyyy-mm-dd.'})
                 # Validate year is reasonable
@@ -3949,12 +4345,13 @@ def api_inline_edit():
                         return jsonify({'ok': False, 'error': f'Year {d.year} is out of range (1950-2099).'})
                 except:
                     return jsonify({'ok': False, 'error': 'Invalid date.'})
-                # Check lock: don't allow moving INTO a locked period
-                if lock and parsed <= lock:
-                    return jsonify({'ok': False, 'error': f'Cannot set date to {parsed} — on or before lock date ({lock}). Change lock date first.'})
+                # The whole fence (v185: the ceiling was missing here)
+                fence = models.date_fence_error(parsed)
+                if fence:
+                    return jsonify({'ok': False, 'error': f'Cannot set date to {parsed}. {fence}'})
                 # Check lock: don't allow editing a transaction that's already locked
                 if lock and txn and txn['date'] <= lock:
-                    return jsonify({'ok': False, 'error': f'Transaction is locked (date {txn["date"]} is before lock date {lock}).'})
+                    return jsonify({'ok': False, 'error': f'Transaction is locked (date {txn["date"]} is on or before the {words}).'})
                 db.execute("UPDATE transactions SET date=? WHERE id=?", (parsed, txn_id))
             elif field == 'reference':
                 db.execute("UPDATE transactions SET reference=? WHERE id=?", (value, txn_id))
@@ -3969,6 +4366,12 @@ def api_inline_edit():
                 if line_count > 2:
                     return jsonify({'ok': False, 'error': 'Split transaction — edit in transaction detail view'})
                 new_amt = models.parse_amount(value) if value.strip() else 0
+                # v185: a memo line is ONE line, so nothing would take the other
+                # side and the books would stop balancing (the outside review
+                # broke the trial balance this way in two clicks).
+                if line_count < 2 and new_amt:
+                    return jsonify({'ok': False, 'error': 'This is a memo line (one line, no other '
+                                    'side). To post an amount, enter it with an account to post against.'})
                 # The user sees amounts in normal-balance terms, so flip for credit-normal accounts
                 acct_row = db.execute(
                     "SELECT a.normal_balance FROM lines l JOIN accounts a ON l.account_id=a.id WHERE l.id=?",
@@ -4011,6 +4414,8 @@ def api_inline_edit():
                     return jsonify({'ok': False, 'error': 'No cross-account line found'})
             else:
                 return jsonify({'ok': False, 'error': f'Unknown field: {field}'})
+            if before:
+                models.audit_edit(db, txn_id, before)
         
         return jsonify({'ok': True})
     except Exception as e:
@@ -4091,10 +4496,9 @@ def api_block_move():
         if to_acct['account_type'] == 'total':
             return jsonify({'ok': False, 'error': f'"{to_name}" is a total/computed account — you can\'t move lines onto it. Pick a detail account.'})
 
-        lock = models.get_meta('lock_date', '')
-        
         allow_opening = _opening_confirmed()
         with models.get_db() as db:
+            lock, _words = models.effective_lock(db)
             moved = 0
             skipped_rec = 0
             skipped_open = 0
@@ -4114,7 +4518,9 @@ def api_block_move():
                 if not allow_opening and models.is_opening_txn(row['tid'], db):
                     skipped_open += 1
                     continue
+                before = models.txn_snapshot(db, row['tid'])
                 db.execute("UPDATE lines SET account_id=? WHERE id=?", (to_acct['id'], lid))
+                models.audit_edit(db, row['tid'], before, 'move')
                 moved += 1
 
         return jsonify({'ok': True, 'moved': moved, 'skipped_reconciled': skipped_rec,
@@ -4187,7 +4593,7 @@ def api_stripe_post():
         
         if not deposit_date:
             return jsonify({'ok': False, 'error': 'Deposit date is required'})
-        parsed_date = _parse_date(deposit_date)
+        parsed_date = models.normalize_date(deposit_date)
         if not parsed_date:
             return jsonify({'ok': False, 'error': 'Invalid date format'})
         
@@ -4380,7 +4786,11 @@ def api_import_csw_aje():
         for csw_name, acct_id in account_map.items():
             int_map[csw_name] = int(acct_id)
 
-        result = models.import_aje_entries(parsed['entries'], int_map, ref_prefix, journal_account=ref_prefix)
+        try:
+            result = models.import_aje_entries(parsed['entries'], int_map, ref_prefix,
+                                               journal_account=ref_prefix)
+        except ValueError as e:
+            return jsonify({'ok': False, 'error': str(e)})
 
         # Clean up cache
         try:
@@ -4595,15 +5005,16 @@ def export_data():
 
 @app.route('/export/writeup')
 def export_writeup():
-    """The write-up handoff (Willy): CY+PY itemized, 5-year comparatives,
+    """The write-up / working-paper handoff: CY+PY itemized, 5-year comparatives,
     chart, layouts, check_books. One definition — models.export_writeup()."""
     if not models.get_db_path():
         return redirect(url_for('library'))
     try:
-        payload = models.export_writeup()
+        # ?as_at=YYYY-MM-DD reads an earlier year end (v195); read-only.
+        payload = models.export_writeup(as_at=request.args.get('as_at') or None)
     except ValueError as e:
         flash(str(e))
-        return redirect(url_for('tools'))
+        return redirect(url_for('tools_page'))
     company = payload['meta']['company_name']
     safe_name = company.replace(' ', '_').replace('/', '-')[:40]
     fy = payload['meta']['fiscal_year']
@@ -4616,8 +5027,7 @@ def export_writeup():
 
 def _apply_structure(payload, txn_count=0):
     """Write a structure payload (accounts, reports, tax codes, rules) into the
-    OPEN books. One definition — every structure import
-    comes through here, so they can never disagree about what an import means.
+    OPEN books. One definition for structure imports.
 
     Returns (accounts, reports, rules) actually written."""
     with models.get_db() as db:
@@ -4758,88 +5168,16 @@ def import_data():
         flash('This is not a Grid data export file', 'error')
         return redirect(url_for('settings'))
 
-    # Build account name → id map from current database (total accounts are
-    # not postable — a restore must not smuggle lines onto them)
-    with models.get_db() as db:
-        acct_map = {}
-        total_names = set()
-        for a in db.execute("SELECT id, name, account_type FROM accounts").fetchall():
-            acct_map[a['name'].upper()] = a['id']
-            if a['account_type'] == 'total':
-                total_names.add(a['name'].upper())
-
-    # Temporarily disable lock date for import
-    saved_lock = models.get_meta('lock_date', '')
-    if saved_lock:
-        models.set_meta('lock_date', '')
-
-    imported = 0
-    skipped = 0
-    errors = []
-
+    # v185: through the door, all or nothing (models.import_grid_data). It
+    # used to INSERT row by row, skip what failed and post the rest; the
+    # ceiling and the two-line rule were never asked. The lock is never lifted.
     try:
-        with models.get_db() as db:
-            for txn in payload.get('transactions', []):
-                # Resolve account names to IDs
-                lines_resolved = []
-                missing = []
-                for ln in txn.get('lines', []):
-                    acct_name = ln['account_name']
-                    acct_id = acct_map.get(acct_name.upper())
-                    if not acct_id:
-                        missing.append(acct_name)
-                    elif acct_name.upper() in total_names:
-                        missing.append(f"{acct_name} (total account — not postable)")
-                    else:
-                        lines_resolved.append((acct_id, ln['amount'], ln.get('description', ''),
-                                              ln.get('reconciled', 0), ln.get('sort_order', 0)))
-
-                if missing:
-                    errors.append(f"Txn {txn['date']} '{txn['description']}': missing accounts: {', '.join(missing)}")
-                    skipped += 1
-                    continue
-
-                # Check balance
-                total = sum(lr[1] for lr in lines_resolved)
-                if total != 0:
-                    errors.append(f"Txn {txn['date']} '{txn['description']}': does not balance (off by {total})")
-                    skipped += 1
-                    continue
-
-                # Insert transaction
-                cur = db.execute(
-                    "INSERT INTO transactions(date, reference, description, created_at) VALUES(?,?,?,?)",
-                    (txn['date'], txn.get('reference', ''), txn.get('description', ''),
-                     txn.get('created_at', datetime.now().strftime('%Y-%m-%d %H:%M:%S'))))
-                txn_id = cur.lastrowid
-
-                # Insert lines with reconciled flag
-                for acct_id, amount, desc, reconciled, sort_order in lines_resolved:
-                    db.execute(
-                        "INSERT INTO lines(transaction_id, account_id, amount, description, reconciled, sort_order) "
-                        "VALUES(?,?,?,?,?,?)",
-                        (txn_id, acct_id, amount, desc, reconciled, sort_order))
-
-                imported += 1
-
-    except Exception as e:
-        flash(f'Import failed at transaction {imported + 1}: {e}', 'error')
-        # Restore lock date
-        if saved_lock:
-            models.set_meta('lock_date', saved_lock)
+        batch, n = models.import_grid_data(payload.get('transactions', []))
+    except ValueError as e:
+        flash(f'Data import refused: {e}', 'error')
         return redirect(url_for('settings'))
-
-    # Restore lock date
-    if saved_lock:
-        models.set_meta('lock_date', saved_lock)
-
-    if errors:
-        for err in errors[:10]:  # Show first 10 errors
-            flash(err, 'error')
-        if len(errors) > 10:
-            flash(f'... and {len(errors) - 10} more errors', 'error')
-
-    flash(f'Data imported: {imported} transactions ({skipped} skipped)', 'success')
+    flash(f'Data imported: {n} transactions as batch {batch} (Import → Undo removes it whole).',
+          'success')
     return redirect(url_for('settings'))
 
 
@@ -4855,6 +5193,35 @@ def import_rules_page():
     accounts = models.get_accounts()
     return render_template('rules.html', company=company, rules=rules,
         tax_codes=tax_codes, accounts=accounts)
+
+@app.route('/api/rules/learn')
+def api_rules_learn():
+    """Mine posted history for description->account patterns. Writes nothing."""
+    try:
+        res = models.learn_rules_from_history(
+            source_account=(request.args.get('source', '') or '').strip() or None,
+            date_from=(request.args.get('from', '') or '').strip() or None,
+            date_to=(request.args.get('to', '') or '').strip() or None,
+            min_count=int(request.args.get('min', 3)),
+            min_share=float(request.args.get('share', 0.80)),
+            limit=int(request.args.get('limit', 200)),
+            include_weak=request.args.get('weak', '') in ('1', 'true', 'on'))
+        return jsonify({'ok': True, **res})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)})
+
+
+@app.route('/api/rules/learn/accept', methods=['POST'])
+def api_rules_learn_accept():
+    """Write the proposals a person accepted. Judgement stays on this side."""
+    try:
+        data = request.get_json() or {}
+        out = models.create_rules_from_history(
+            data.get('accepted') or [], priority=int(data.get('priority', 5)))
+        return jsonify({'ok': True, **out})
+    except Exception as e:
+        return jsonify({'ok': False, 'error': str(e)})
+
 
 @app.route('/api/rule-add', methods=['POST'])
 def api_rule_add():
@@ -4901,18 +5268,25 @@ def delete_rule(rule_id):
 def save_tax():
     code_id = request.form.get('code_id', '').strip().upper()
     description = request.form.get('description', '').strip()
-    rate = float(request.form.get('rate_percent', '0'))
+    rate = request.form.get('rate_percent', '0')
     collected = request.form.get('collected_account', '').strip()
     paid = request.form.get('paid_account', '').strip()
-    if code_id:
-        models.save_tax_code(code_id, description, rate, collected, paid)
-        flash(f'Tax code {code_id} saved', 'success')
+    auto_create = request.form.get('auto_create') in ('1', 'on', 'true')
+    try:
+        code = models.save_tax_code(code_id, description, rate, collected, paid,
+                                    auto_create=auto_create)
+        flash(f'Tax code {code} saved', 'success')
+    except ValueError as e:
+        flash(f'Tax code not saved: {e}', 'error')
     return redirect(url_for('import_rules_page'))
 
 @app.route('/tax/delete/<code_id>', methods=['POST'])
 def delete_tax(code_id):
-    models.delete_tax_code(code_id)
-    flash(f'Tax code {code_id} deleted', 'success')
+    try:
+        models.delete_tax_code(code_id)
+        flash(f'Tax code {code_id} deleted', 'success')
+    except ValueError as e:
+        flash(f'Tax code not deleted: {e}', 'error')
     return redirect(url_for('import_rules_page'))
 
 # ─── Rules Export/Import ─────────────────────────────────────────
@@ -4974,7 +5348,6 @@ def clone_file():
             flash(str(e), 'error')
             return redirect(url_for('clone_file'))
         
-        import shutil
         base = os.path.dirname(os.path.dirname(source))
         new_dir = os.path.join(base, new_folder)
         os.makedirs(new_dir, exist_ok=True)
@@ -4983,13 +5356,28 @@ def clone_file():
             flash('File already exists in that folder', 'error')
             return redirect(url_for('clone_file'))
         
-        shutil.copy2(source, new_path)
-        
-        # Purge transactions from the new file
+        # v182: through SQLite, not a file copy. shutil.copy2 took the .db
+        # alone and missed whatever still sat in an open book's -wal (the
+        # outside review). VACUUM INTO reads both and writes one whole file.
         import sqlite3
+        src = sqlite3.connect(source)
+        try:
+            src.execute("VACUUM INTO ?", (new_path,))
+        finally:
+            src.close()
+
+        # Purge transactions from the new file
         conn = sqlite3.connect(new_path)
         conn.execute("DELETE FROM lines")
         conn.execute("DELETE FROM transactions")
+        # v189: a new file starts its own log (it opens with a 'start' line);
+        # the pins pointed at lines that are gone.
+        have = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+        if 'audit' in have:
+            conn.execute("DROP TRIGGER IF EXISTS audit_no_delete")
+            conn.execute("DELETE FROM audit")
+        if 'pins' in have:
+            conn.execute("DELETE FROM pins")
         conn.execute("UPDATE meta SET value=? WHERE key='company_name'", (new_company,))
         conn.execute("UPDATE meta SET value=? WHERE key='fiscal_year'", (year,))
         # Reset any column configs
@@ -5287,7 +5675,7 @@ def launch_window(url):
     can open it. This function only decides HOW the window is raised: a
     Chromium-family browser (Chrome/Edge/Brave/Chromium/Vivaldi) can give a
     DEDICATED APPLICATION WINDOW with no tabs and no address bar via --app=,
-    which is the vDOS feel. Firefox has no equivalent (site-specific browsers
+    for a clean desktop-app feel. Firefox has no equivalent (site-specific browsers
     were removed), so on a Firefox machine this falls through to the OS default
     browser and Grid opens as an ordinary window. Everything works either way;
     only the chrome around it differs. GRID_NO_WINDOW=1 prints the URL instead."""
@@ -5408,7 +5796,11 @@ def main():
     else:
         print(f"\n  Grid — Accounting")
         print(f"  No books open. Select a client from the library.")
-    
+    # v198: say so when the installed parts are not the set the suite passed on.
+    _pw = models.parts_warning()
+    if _pw:
+        print(f"\n  !! {_pw}")
+
     from werkzeug.serving import make_server
     _server = make_server('127.0.0.1', port, app, threaded=True)
 

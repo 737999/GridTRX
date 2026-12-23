@@ -11,11 +11,11 @@
 - Account names are case-insensitive. Use UPPER by convention.
 
 ## Architecture
-- Database: Single SQLite file (books.db) per client. Copy it, back it up. It is confidential client financial data — never transmit it anywhere without the user's explicit OK.
+- Database: Single SQLite file (books.db) per client. Copy it, back it up.
 - Logic: models.py is the single source of truth. All three interfaces call it.
 - Three interfaces, one engine:
   1. MCP Server (preferred) — Structured JSON tools, typed parameters, deterministic output.
-  2. CLI (fallback) — One-shot shell commands. Zero dependencies beyond Python 3.7+.
+  2. CLI (fallback) — One-shot shell commands. Zero dependencies beyond Python 3.9+.
   3. Browser UI (for humans) — Flask at localhost:5000 via run.py. Same database, same data.
      Opens in its OWN application window (Chrome/Edge --app). Closing that window
      performs the FORMAL close — WAL folded into the .db, single-instance lock
@@ -31,6 +31,19 @@ python cli.py <path/to/books.db> <command>
 
 Runs a command, prints output to stdout, exits. Chain with && for multi-step.
 
+EXIT STATUS: 0 = done; 1 = the command REFUSED (bad input, lock date,
+ceiling, a model-layer refusal, an unknown command, import rows not posted).
+The message is printed either way; the status is what a script reads. `&&`
+chains therefore stop at the first refusal.
+
+QUOTING: each shell argument stays one argument —
+    cli.py books.db postx 2025-12-31 "Prelim: vehicle costs"
+posts that whole description. The old workaround '"two words"' still works.
+A single argument holding the whole command (cli.py books.db "tb 2025-12-31")
+also still works.
+A piped `postx` whose leg is bad posts NOTHING and exits 1 (at a keyboard
+the leg is simply re-keyed).
+
 ## Essential Commands
 
 ### Read Operations
@@ -45,6 +58,9 @@ accounts                            # List all accounts
 accounts posting                    # List only posting accounts
 find bank                           # Search accounts by name
 search rent                         # Search transactions by description
+    # Newest first. Shows 100 and SAYS "100 of N" when there are more;
+    # search rent --all shows every one. ID = the transaction id for recode.
+    # ledger <acct> shows the same id in its Txn column.
 rules                               # List all import rules
 info                                # Company name, fiscal year, lock date
 trace RE                            # Trace accumulation tree for a total
@@ -58,25 +74,112 @@ post 2025-03-01 "March rent" 1500.00 EX.RENT BANK.CHQ
 postx 2025-03-01 "Compound entry"
     # Multi-line transaction. Enter lines interactively.
 
-importcsv ~/data/jan2025.csv BANK.CHQ
-    # Import bank CSV. Applies import rules to auto-categorize.
-    # Unmatched rows go to EX.SUSP.
+importcsv ~/data/jan2025.csv BANK.CHQ --expect 12,345.67
+    # Import bank CSV. Import rules pick each row's account; unmatched rows go
+    # to EX.SUSP. ALL OR NOTHING: one row that cannot post refuses the
+    # whole file. --expect = the statement's closing balance: no tie = nothing
+    # posted, and rows matching the books (date+desc+amount) are listed as the
+    # likely duplicates. --no-expect for a file with no statement. --dry-run,
+    # --json, --as-of <date>. Exit 0 posted, 1 refused (nothing changed).
 
-importofx ~/data/jan2025.qbo BANK.CHQ
-    # Import bank OFX/QBO file. Same rules as importcsv.
+importofx ~/data/jan2025.qbo BANK.CHQ --expect 12,345.67
+    # Import bank OFX/QBO file. Same gate; a FITID already in the books is skipped.
+
+imports [n] / unimport <batch>
+    # List import batches / remove one whole (the browser's Undo).
 
 importaje ~/data/aje_export.iif 25AJE
-    # Import CaseWare AJE export (IIF or Venice format).
-    # Parses entries, maps CsW accounts to Grid accounts, posts all.
+    # Import native CaseWare AJE export (QuickBooks IIF or Venice/MYOB format).
+    # 100% local — no external API calls. Parses entries, maps account names, posts all.
 
 addrule SHOPIFY REV.SVC G5 10
-    # Add import rule: keyword SHOPIFY -> account REV.SVC, GST 5%, priority 10
+    # Add import rule: keyword SHOPIFY -> account REV.SVC, GST 5%, priority 10.
+    # A missing account / tax code, or a total, is refused (exit 1).
+    # editrule <id> <kw> <acct> [tax|none] [pri]: what is left off is kept.
 
 delrule 42
     # Delete import rule by ID
 
-addaccount EX.PARKING D "Parking Expense"
-    # Add new posting account. D=debit-normal, C=credit-normal.
+addaccount EX.PARKING D "Parking Expense" --report IS --after EX.RENT
+    # Add a posting account AND put it on a statement, in one step (one
+    # transaction — a refused placement creates nothing). D=debit-normal,
+    # C=credit-normal. --after puts it below a neighbour and rolls it into the
+    # SAME total; --total TOTEX names the total instead; --num carries the
+    # source chart's number. No --report = refused (its postings would drop
+    # off the statements). A total account: addaccount TOTX D "Total X" total
+
+placeaccount EX.PARKING IS --after EX.RENT
+    # Put an EXISTING account on a statement. Same rules: --after inherits the
+    # neighbour's total, --total names one, neither = refused.
+
+moveaccount REV.BOARD IS --after REV.BALES
+    # Move a line ALREADY on a statement to sit after another account; it
+    # rolls into that neighbour's total. Layout only: no balance moves, only
+    # the totals it rolls into. Prints where it was, where it is, and the
+    # report check. Refused (nothing changed) for a total, a line that also
+    # rolls into a second total, or a move that breaks the report chain.
+    # --total names the total instead of --after, and may be empty so far.
+    # --after also takes line:<id>, from reportlines, with a --total.
+
+reportlines BS
+    # Every line on a statement with its id: heading, rule, blank, account,
+    # total, what it rolls into. Headings, rules and blanks have no account, so
+    # the commands below name them by this id.
+addline BS --after TOTBANK --heading "Investments:"
+    # Also --rule single|double; neither adds a blank line.
+delline IS 142
+    # Removes a heading, rule or blank. Refuses an account line or a total.
+editline BS SEC.4755 ""
+    # Sets a line's own text; "" clears it. The CLI `report` prints the line's
+    # text first; PDF statements print the account's description first.
+placeaccount TOTINV BS --after line:412 --total CA
+    # A total account goes on as a total line, on one report only.
+deltotal GROSS IS --into OPINC
+    # Takes a total off; what rolled into it rolls into --into, on every report;
+    # the account record goes. Refused for a system total (RE, NI, TA, TL, TLE),
+    # one on another report too, a line that would count twice, or a loop. Rules
+    # and headings beside it stay; delline those.
+deltotal IS.REV FS-IS --unlink
+    # What rolled into it simply stops (that one link comes off each line;
+    # its other totals stay); refused if a line would roll into nothing, or the
+    # total has transaction lines. Audit row.
+unlinktotal BS TOTBANK B
+    # One total-to link off one line (a total line too); its other totals
+    # stay, packed into slot 1 up. Refused if it is the line's only total.
+delreport FS-IS --unlink
+delreport FS-IS --unlink --apply
+    # Delete a report, its lines, and the accounts left on no report.
+    # Plain `delreport R` is refused while lines elsewhere roll into accounts
+    # that live only on R; --unlink lists those links, the accounts and lines,
+    # and changes nothing; --apply does it. Refused for BS/IS/TRX/AJE, an
+    # account with postings living only on R (orphaned history), a system /
+    # control / rule / tax / interco account living only on R, a line left
+    # rolling into nothing, or ANY figure on another report that would change.
+    # Useful for removing extra presentation reports (e.g. FS-BS, FS-IS) and
+    # the slot-2 caption links the working lines carry into them.
+    # Every layout command prints `totals moved` and the report check. A new
+    # report-check error puts everything back. No posting moves, no GIFI changes.
+    # READ `totals moved`: "validate: clean" does not mean the layout is right.
+    # Assets moved under liabilities still balance, so the check passes while
+    # TA changes. It is allowed, because a misfiled account may belong there.
+
+delaccount REV.OTHER
+    # Remove an EMPTY posting account: its line on every report, then the
+    # account (its GIFI code goes with it). Prints each line removed and the
+    # report check. Refused (nothing changed) if it has any entry in any year
+    # (recode them first), is a total or anything totals to it, is a system or
+    # AR/AP control account, an import rule (delrule first) or tax code posts
+    # to it, or it has an intercompany link (interco unlink first).
+
+recode 412 REV.BOARD REV.BALES [G5]
+    # Change the account on ONE line of a posted transaction, in place. Same
+    # transaction number; the bank line keeps its reconciliation tick; the
+    # lock is obeyed. A tax code treats the line as gross and splits out the
+    # tax, as reclass does (refused if the entry already has that tax line).
+    # Use it instead of post-a-copy / delete / re-reconcile.
+
+company "Acme Holdings Ltd."
+    # Show or set the company name printed on every statement.
 
 aje
     # Adjusting entries. 'aje' lists the years; 'aje 26AJE' lists that year's
@@ -84,8 +187,11 @@ aje
     # Adjusting Entries"); 'aje post 26AJE file.csv' posts ONE entry;
     # 'aje del 26AJE 26AJE03' removes one. Never hand-post an AJE with postx.
 
-openings ~/client/tb.csv
+openings ~/client/tb.csv --expect 35065.00
     # Post a client's opening balances from a CSV (account,description,amount).
+    # --expect (or an `expected_re,35065.00` line in the file) is the RE the
+    # prior-year statements show, as a credit: the post is REFUSED unless the
+    # computed residual ties. A header row is skipped wherever it sits.
     # THE only supported conversion: creates TRX.OPEN, computes retained earnings
     # as the residual into RE.OB, lands as one atomic batch. Never hand-post one.
     # 'openings' alone shows status; 'openings delete' removes it for a re-do.
@@ -102,21 +208,53 @@ ceiling next
 lock 2025-08-31
     # Set lock date. Prevents changes on or before this date.
     # (Perpetual RE: opening/closing RE are computed, never posted or closed.)
+    # FORWARD is free. BACK (or `lock none`) reopens a closed period: refused
+    # unless `--reopen` — the OPERATOR'S call, never an agent's — and recorded.
+    # check_books then reports the reopened window, and whether anything in it
+    # changed (fingerprint), for good. `lock history` lists every change.
+
+lock 2026-09-30 --accept "24AJE posted"
+    # A reopen whose change was MEANT (a late AJE year: lock <last filed
+    # YE> --reopen, aje post, then this). The re-lock records the window as it
+    # is now, with the reason; check shows it as ok ("accepted ..."). Anything
+    # that changes in that window AFTER the acceptance flags it again. Refused
+    # with --reopen, or when no reopened window up to that date has changed.
+
+reconcile BANK.CHQ list 2026-03-31
+    # The uncleared lines, each with its line id.
+reconcile BANK.CHQ clear 2026-03-31 412 415 418
+    # Mark those lines cleared on that statement (the [Rec] tag). Every id must
+    # be a line on BANK.CHQ or NOTHING is marked. `reconcile BANK.CHQ reopen 412`
+    # un-clears. What cleared is read off the statement; never inferred.
+
+reconcile GST.OUT list --cleared [from] [to]
+    # The lines that ARE ticked, each with its line id and statement tag
+    # ('(no statement)' = a plain tick). Take ticks off with
+    # `reconcile GST.OUT reopen <ids>`. Nothing reopens by itself — a tick on a
+    # bank account may be a real reconciliation.
 
 ### Export
 exporttb trial_balance.csv 2025-12-31   # TB to CSV
 exportcsv IS income.csv 2025-01-01 2025-12-31  # Report to CSV
+exportwriteup [file]                    # Write-up / working-paper handoff JSON
+exportwriteup --as-at 2024-07-31
+    # The same handoff as at an EARLIER year end of the same book: window,
+    # comparatives and printed figures all anchor on that year. Read-only.
+    # Must be one of the book's own year ends, not after the working one.
+    # meta.fiscal_year = the year exported; meta.working_fiscal_year = the
+    # book's; meta.lock_date = the book's real lock. Never cut a perpetual
+    # book (delete later postings, move its year back) to read an old year.
 
 ## Standard Workflow
-1. Create books:        new ~/clients/acme "Acme Corp"
+1. Create books:        new ~/clients/acme "Acme Corp" [MM-DD] [--type retail]
    (Working year-end = the most recent one that has passed; posting stops there)
-2. Import bank data:    importcsv ~/data/bank.csv BANK.CHQ
-   Or OFX/QBO:          importofx ~/data/bank.qbo BANK.CHQ
-   (Rows after the ceiling are skipped — 'ceiling next' first if needed)
+2. Import bank data:    importcsv ~/data/bank.csv BANK.CHQ --expect <closing balance>
+   Or OFX/QBO:          importofx ~/data/bank.qbo BANK.CHQ --expect <closing balance>
+   (A row after the ceiling refuses the file — 'ceiling next' first if needed)
 3. Review suspense:     ledger EX.SUSP
 4. Add rules:           addrule <keyword> <account> [tax] [priority]
-5. Delete suspense:     delete <txn_id>  (for each misposted entry)
-6. Re-import:           importcsv ~/data/bank.csv BANK.CHQ
+5. Remove the import:   unimport <batch>  (imports lists them)
+6. Re-import:           importcsv ~/data/bank.csv BANK.CHQ --expect <closing balance>
 7. Verify:              tb  (debits must equal credits)
 8. Run reports:         report BS && report IS
 9. Next fiscal year:    lock 2025-12-31  &&  fye 2026-12-31
@@ -154,7 +292,7 @@ Always check list_accounts (MCP) or accounts (CLI) first before creating anythin
 - H15  HST 15%
 - E    Exempt (no tax split)
 
-## CRITICAL: Perpetual Retained Earnings System (LAP-style)
+## CRITICAL: Perpetual Retained Earnings System
 GridTRX uses perpetual totals — there is NO year-end close and NO rollforward.
 Net income is computed dynamically by the total-to chain and flows to the BS in
 real time; opening/closing retained earnings are COMPUTED, not posted. The chain
@@ -326,7 +464,21 @@ Shows each contributor's own balance, received accumulation, and dumped value.
 
 ## Important Notes
 - Lock date prevents posting to closed periods (floor). Check with: lock
-- F2 is CONTRACT / drill UP (LAP): it goes to the report the CURRENT account
+- Suspense (check_books "Suspense cleared") is EVERY posting account whose name
+  or description says suspense / uncategorized / unclassified / unidentified /
+  "Ask My Accountant" — not just EX.SUSP (models.suspense_accounts).
+- A rule learned when clearing suspense (reclass) drops tokens carrying 4+
+  digits — a one-time bank reference is never a keyword.
+- CODE vs NAME. An account's code (EX.RENT, TOTBANK) is operator
+  shorthand; its description is the plain-English name a client reads.
+  Client-facing output (PDF statements, year-end package, print view, CSV
+  Description column) prints the name, and a BLANK where there is none, never
+  the code: an unnamed subtotal is a number under a rule. `report` on the CLI
+  shows both ("CA  Total Current Assets"); MCP generate_report puts the name in
+  description and the code in account_name. check_books "Statement line names"
+  flags any account WITH POSTINGS that has no name — give every posting account
+  a plain-English description (editaccount <code> --desc "Name").
+- F2 is CONTRACT / drill UP: it goes to the report the CURRENT account
   lives on, never back to wherever you navigated from. F5 is drill down / jump.
 - FY ceiling prevents posting beyond the fiscal year end. Check with: ceiling
 - Posting window is (lock_date, ceiling]. Work in batches per fiscal year.
@@ -346,7 +498,7 @@ Both the MCP server and CLI enforce this boundary — paths outside the workspac
 pip install mcp
 GRIDTRX_WORKSPACE=~/clients python mcp_server.py
 
-The MCP server exposes 19 typed tools (12 read, 7 write) that wrap models.py directly.
+The MCP server exposes 97 typed tools that wrap models.py directly.
 No shell parsing needed — agents get structured JSON responses.
 GRIDTRX_WORKSPACE is mandatory — the server will not start without it.
 
@@ -355,44 +507,146 @@ Add to Claude Desktop config (claude_desktop_config.json):
 
 Every tool takes db_path as its first parameter (must resolve inside the workspace).
 
-## LAP-Inherited Mechanics (v103)
-GridTRX carries forward proven conventions from legacy accounting programs (LAP):
+## Core Ledger Mechanics
 - RECONCILED IS SETTLED: a reconciled line blocks edit/delete/move/split of its
   transaction everywhere (web, CLI, MCP — enforced in models). Unreconcile first.
+  ONE exception, by design: `recode` changes the account on ANOTHER line
+  of the entry; the reconciled line itself never changes, so its tick stays.
+  Recode refuses to change the reconciled line.
 - [Rec] HOLDS A VALUE: clearing an item on the Reconcile screen stamps the
   statement date into lines.reconciled (text tag; 0 = open). SQL predicates must
   use models.REC_SQL, never `reconciled=1`.
+  HEADLESS: reconcile_summary / uncleared_items / reconcile_lines expose
+  the same rec to MCP — get_ledger and uncleared_items carry line_id, which is
+  what reconcile_lines takes. `statement_tag` is the [Rec] value. WHAT cleared
+  is read off the bank statement; never infer it.
 - BALANCE ENTRY: in the ledger entry row, leave Amount blank and type the
   running balance — the amount is derived (target − current display balance).
 - BOOMERANG: entering the account's OWN name as cross-account posts a net-zero
-  item+cross-item pair on one account — the LAP idiom for partial payments on
+  item+cross-item pair on one account — an idiom for partial payments on
   open-item AR/AP (close one side, the other stays open as the remainder).
 - NEXT REF#: per-account auto-numbering for blank references (ledger "Ref#"
   button; accounts.next_ref; manual refs never bump the counter).
 - PROOF: the topbar shows the sum of all line amounts — green "PROOF 0.00"
   always; anything else means the books are broken.
-- HISTORY: /account/<id>/history is the LAP history view (month × Dr/Cr/net/
+- HISTORY: /account/<id>/history is the monthly history view (month × Dr/Cr/net/
   balance with bars).
+- WHO DID WHAT: tables `users` + `audit`; transactions.created_by /
+  changed_by / changed_at (user ids). The DOOR decides the role: browser =
+  the person at this machine (grid.json operator_name, "signs as" on the
+  Library page); CLI and MCP = an agent, named by env GRID_AGENT or the
+  unnamed agent 'AI' (u-ai). models.act_as(name, role, door) sets it per
+  PROCESS; current_actor(db) registers on first use (permanent random id
+  u-xxxxxx; unique initials; slots 1-3 people, 4-6 agents; retire, never
+  delete). An agent whose initials clash with anyone is REFUSED. Only a
+  person changes users (edit dates, retire): set_user_edit_date /
+  set_user_active refuse an agent. effective_lock(db) = later of lock date
+  and the actor's edit date; every lock check uses it and says whose date.
+  For an AGENT the edit date is the strictest edit date of ANY active
+  agent (_agent_floor): names are self-declared, so a per-agent date cannot be
+  escaped by dropping or changing GRID_AGENT. People keep their own dates.
+  An AJE batch is worded by ADJUSTMENT, not transaction: "posted 1
+  adjusting entry (26AJE01) ... 2 legs as transactions #53-#54" (each leg is
+  its own 2-line transaction).
+  Logging: _audit(db, ...) on the caller's connection (commits with the
+  change). One line per post/memo/edit/recode/move/delete, ONE line per
+  batch (post-batch/delete-batch), ONE per adjustment deleted (delete-aje,
+  every leg in detail), plus lock, lock-accept, pin,
+  user, restore, start. Edits log before/after snapshots and only when
+  something changed. Append-only by trigger (raw UPDATE/DELETE abort).
+  ACCOUNT EDITS: An account's own fields (models.ACCOUNT_FIELDS:
+  description, account_number, gifi_code, gifi_code_else, leadsheet,
+  normal_balance, interco_book, interco_account) are written ONLY by
+  _set_account_fields(db, id, field=value): one 'account' row per field that
+  changes, "BANK.CHQ number: "105" -> "110"" (detail: account, account_id,
+  field, before, after). Same value = no write, no row. Every door goes
+  through it: editaccount / update_account, set_gifi + load_gifi_map, a
+  placed line taking its group's GIFI, leadsheet, interco link/unlink, the
+  browser's flip-sign and its add-line correction. Read them with
+  log --action account (CLI), read_audit_log(action='account') (MCP), /audit.
+  restore_backup carries the set-aside log across (_carry_audit). Clone
+  starts a fresh log. NOT logged: reconcile ticks,
+  doc-on-file, report layout, account setup (creating an account, a whole
+  chart loaded from a structure file, a new book's defaults). Doors: /audit page, topbar
+  initials, Options > Users, transaction page "Who"; CLI whoami/users/log;
+  MCP whoami/list_users/read_audit_log, get_transaction.authors.
+- PINNED BALANCES: A sticky note on ONE line's running balance (figure + note),
+  table `pins`, posts nothing. Status is recomputed from the book every time: ok / off
+  (diff = current - pinned) / gone (the line was deleted or moved off the
+  account; the pin stays so the deletion shows). Stored RAW (+Dr/-Cr); the
+  browser and MCP speak the account's display sign. Anyone may add, change or
+  remove one: it is a bookkeeping aid, not a control (the bank rec is the
+  control). Locking a period over a red pin WARNS, never refuses; check_books
+  lists off pins as attention. Doors: ledger backslash menu or right-click a
+  row > Pin balance (green/red outline, corner flag opens the note); CLI
+  pin / unpin / pins [--off] (exit 1 if any off), and a Pin column on
+  `ledger`; MCP pin_balance / list_pins / unpin_balance, and get_ledger rows
+  carry `pin`. Agents: pin each statement's closing balance as you key, and
+  report off pins; never re-pin to make one tie unless told the change was meant.
 
-## Backups (v104 — LAP "Backup Books"/"Check Books")
+## Learning rules from history
+learn_rules_from_history() mines POSTED history for description -> account
+patterns and proposes import rules. The operator's junior-accountant heuristic:
+"look at what we did last year and copy it — if petrocan always went to ex.fuel,
+post it there." Run it on a converted book or a previous accountant's GL BEFORE
+importing a new year.
+- TWO-LINE transactions only (the shape an import produces, the only shape where
+  "the other side" is unambiguous). Multi-leg entries are COUNTED and reported as
+  transactions_not_mined — never filtered away in silence.
+- Target side = the other side of source_account if given, else the INCOME
+  STATEMENT side. Two IS sides or none = skipped and counted, never guessed.
+- EX.SUSP is never proposed as a destination.
+- Keyword extraction reuses _extract_rule_keyword — ONE definition, the same one
+  reclassify_suspense learns single rules with.
+- Grades: 'rule' (>= min_count hits AND >= min_share concentration),
+  'suggestion' (>= 2 seen, >= 50%, only with include_weak), else dropped.
+  Every proposal carries the COMPETING accounts and their counts.
+- IT WRITES NOTHING. create_rules_from_history(accepted) is a separate call —
+  finding a pattern is arithmetic, accepting it is judgement. It refuses an
+  unknown account, a total account, and a keyword an existing rule covers.
+Doors: MCP learn_rules_from_history / create_rules_from_history; CLI
+`learnrules [acct] [--from] [--to] [--min N] [--share 0.8] [--weak] [--accept]`;
+web GET /api/rules/learn, POST /api/rules/learn/accept.
+
+## Backups
 - OPENING a set of books (any interface) runs: PRAGMA quick_check gate (corrupt
   file = refused, restore from backups/), then a once-daily verified snapshot
   of the file AS OPENED into backups/<name>.<yyyymmdd-hhmmss>.db (WAL
   checkpointed first; VACUUM INTO; quick_check'd; newest 30 kept).
-- Each snapshot is a complete stand-alone books file. RESTORE = copy one over
-  the .db (books closed), or open the snapshot directly to inspect.
+- Each snapshot is a complete stand-alone books file. RESTORE through
+  the door, never by hand: web Options → Backups → Restore; CLI `restore
+  [<snapshot>]` (works on books too damaged to open: cli.py <books.db> restore
+  <snapshot>); MCP restore_backup(db, snapshot, confirm='restore ...') — the
+  OPERATOR'S call. The door MOVES books.db + -wal + -shm to
+  backups/before-restore-<time>/ (the restore can be undone), then puts the
+  snapshot in with nothing beside it. A hand copy over books.db with a
+  books.db-wal beside it gets that WAL replayed onto it: damaged books, or the
+  snapshot plus the very work it was meant to remove.
+- A 0-byte books.db is REFUSED at open: it is missing books (a sync
+  still landing, a failed copy), not new books. Grid will not build over it.
+- check_books "File integrity" runs PRAGMA integrity_check + foreign_key_check.
+  Open keeps the fast quick_check; quick_check skips index contents.
 - Manual snapshot: web Options → Backup Now; CLI `backup`; MCP tool
   backup_books. Take one before risky bulk operations.
-- /close checkpoints the WAL so the cloud-synced single .db is complete at rest.
+- /clone copies through SQLite (VACUUM INTO), so an open book's -wal comes too.
+- /close checkpoints the WAL so the single .db file is complete at rest.
 
-## Report columns — types, and the reset rule (v132 flows, v134 % of acct)
+## Book format compatibility
+- Every book is stamped with the book FORMAT it was written in and the newest
+  GridTRX release that opened it. `version` shows both, plus this program's.
+- A book stamped by a NEWER GridTRX format is refused at open ("was last worked
+  by a NEWER GridTRX ... Nothing was written"), on every door. Do not work
+  around it (never edit the stamp, never copy the book elsewhere to get in):
+  tell the human this copy needs updating.
+
+## Report columns — types, and the reset rule
 - Up to six columns per report, saved as meta `columns_<report_id>`. Types:
     A           net balance for a period (begin/end)
     D / C       FLOWS — one side only (see the Flows section)
     change      $ change between two columns (a/b)
     pct_change  % change between two columns (a/b)
     pct_acct    COMMON-SIZE — every line as a % of ONE account for the same
-                period (begin/end + acct). LAP's [% of Account].
+                period (begin/end + acct).
                 Expenses as a % of revenue; makes a big year and a small year
                 comparable. The base account shows as 100.0%.
     spacer      a blank gutter (label only)
@@ -408,38 +662,48 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
   ("% of TOTREVV — no such account"); a blank one says "name an account".
   A column of em-dashes with no explanation is not an acceptable answer.
 
-## Procedures (v133 — LAP procedures menu, cut down to what it should be)
-- A procedure is a whole JOB the firm does often enough to have written down —
-  the same reports, the same order, one document, every time. The direct
-  descendant of the firm's own LAP print package.
+## Procedures
+- A procedure is a repeatable report assembly — the same reports, the same
+  order, one document, every time.
 - **It is not a scripting layer and must not become one.** Judgement does not
   run: deciding what a suspense row is stays a person's work. What lives here
   is the ASSEMBLY.
 - Web: on any report press `\` -> **Run Procedure...** -> pick one -> it asks
   for its date -> PDF. CLI/agents: MCP `list_procedures` / `run_procedure`.
 - **EVERY procedure ASKS for its date and defaults to the working year-end —
-  never forces it.** The legacy print job printed the current year and nothing else, so
-  reprinting an earlier year meant editing the procedure. Prior years print here
-  by typing the date.
+  never forces it.** Prior years print here by typing the date.
 - `Print PDF of YE Pkg` — Balance Sheet, Income Statement, Adjusting Entries,
-  one PDF, in that order (the legacy print-package order). Each statement carries FOUR columns:
+  one PDF, in that order. Each statement carries FOUR columns:
   the year, the year before, $ chg, % chg — **current furthest LEFT**, the same
-  order the screen uses and the same order export_report_pdf now uses.
+  order the screen uses and the same order export_report_pdf uses.
 - `Print 13 column report` — twelve monthly columns ending at the date given,
   plus a total. Counts BACK from that date, so it does NOT have to be a fiscal
-  year (LAP could only run fiscal years). **The mode follows the report,
+  year. **The mode follows the report,
   because the accounting does:** an income statement reports ACTIVITY, so each
   column is that month and the twelve add up to a Total column; a balance sheet
   is PERPETUAL, so each column is the balance AS AT that month-end and there is
   no total — twelve month-end balances do not add up to anything.
+- **Calling the PDFs from your own Python.** Defaults print what they
+  always printed.
+  `pdf_reports.monthly_columns_pdf(..., hide_zero=True, font_size=None)`:
+  hide_zero=False keeps accounts that are zero in every column. font_size=None
+  is the standing layout (5.5pt, names cut at 40 characters, and a mono name over
+  about 33 characters can run into a wide amount in the first column). A number
+  sets the type, scales the rows and headings, and measures each name in the real
+  font: it runs until it would reach that row's FIRST AMOUNT, so a dash leaves it
+  about 41 mono characters at 6pt and a full (999,999.99) leaves 30.
+  AMOUNTS ARE NOT FITTED. In true mono, 13 columns are 48pt apart: 6pt holds
+  (999,999.99), 5.5pt holds (9,999,999.99). Twelve month-end balances are 52pt
+  apart: 6pt holds (9,999,999.99). Six months + total are 89pt: 8pt is easy.
+  `pdf_reports.report_pdf(..., footer=None)`: one line at the foot of every page,
+  shrunk to fit the width, never cut.
 - Adding one: an entry in `app.PROCEDURES` (key/title/note/prompt/run). The
   runner returns (pdf_bytes, filename, what_it_contains).
 
-## Retained earnings repairs announce themselves (v136)
+## Retained earnings repairs announce themselves
 - `migrate_re_computed()` runs inside `init_db` on EVERY open, through all three
-  interfaces, and heals a file from any earlier RE shape (pre-v92 PY.CONV/
-  PY.CLOSE, v92/93 RE.CONV/RE.WORK, v94 RE.OFS plug, post-v95 unwired). That
-  part is old. What is new is that **it no longer does it silently.**
+  interfaces, and heals a file from any legacy RE shape (PY.CONV/
+  PY.CLOSE, RE.CONV/RE.WORK, RE.OFS plug, unwired RE). **It never does this silently.**
 - Rewiring RE can MOVE THE NUMBER ON A CLIENT'S BALANCE SHEET — the one figure a
   reader checks. So the migration measures RE either side of itself and records
   what happened in `models.re_repair_note()`: whether RE is unchanged, or moved
@@ -456,7 +720,7 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
   repair only unhooked the one target it expected. The repair now also clears
   every total-to slot on RE.OPEN/RE.CLOSE.
 
-## WHAT GRID IS FOR (v137 — read this before adding anything)
+## WHAT GRID IS FOR (read this before adding anything)
 - **An agent-driven data AGGREGATION engine, "dumb like excel" (simple, easy).**
   It outputs data reports that get keyed into pretty financial statements
   produced ELSEWHERE. CaseWare owns write-up, document creation and the
@@ -464,18 +728,16 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
 - Judge every feature by: does this help AGGREGATE data, or OUTPUT a report an
   accountant keys into CaseWare? If neither, it does not belong here.
 - **Grid is NOT a document manager.** The workpaper / Engagement File tree is
-  HIDDEN from the navigation (v137) — routes and data untouched, one line from
-  coming back. The two pieces that earn their place stay: on-screen REFERENCE
-  MARKS and LEAD-SHEET groupings. Stop there.
+  HIDDEN from the navigation — routes and data untouched. The two pieces that
+  earn their place stay: on-screen REFERENCE MARKS and LEAD-SHEET groupings.
 - A financial statement creator is a LATER question. Do not drift toward it.
 - **Settings vs Tools:** Settings = what the CLIENT IS (name, engagement
   properties, fiscal config). Tools = what you can DO to a file (export/import
-  books). Do not bury a client's own properties among
-  maintenance jobs.
+  books). Do not bury a client's own properties among maintenance jobs.
 
-## New client — the setup interview (v135)
-- **Client folders are NAMED BY THE SYSTEM (v142): `LegalNameCompact-YYYYgx`.**
-  'Meridian Cabinets Ltd' + 2026 -> `MeridianCabinetsLtd-2026gx`
+## New client — the setup interview
+- **Client folders are NAMED BY THE SYSTEM: `LegalNameCompact-YYYYgx`.**
+  'Acme Holdings Inc' + 2026 -> `AcmeHoldingsInc-2026gx`
   — letters and digits only (spaces and punctuation are trouble on Linux and in
   shells); `gx` marks a GridTRX client folder. Every web door that CREATES
   books (new client, clone from template) collects the
@@ -516,7 +778,7 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
 - `check_books` has a **Set up as a client** check: no BS/IS = ERROR (opened,
   never created); chart present but nothing posted = ATTENTION.
 
-## Check Books (v132 — the LAP GL-PROOF and file check, asked as a question)
+## Check Books
 - `check_books(db_path)` / CLI `check` / web `/check` (the PROOF chip in the
   topbar is the link). Read-only: opens nothing, posts nothing, heals nothing.
 - Returns `{ok, errors, attention, summary, checks:[{name, status, detail}]}`.
@@ -525,16 +787,16 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
     attention  real work outstanding. NOT a fault — a to-do.
     ok         nothing to say.
   `ok` is True whenever `errors == 0`; outstanding work never makes it False.
-- What it asks: file integrity (quick_check) · trial balance ties (PROOF) ·
+- What it asks: file integrity (integrity_check) · trial balance ties (PROOF) ·
   every transaction balances (names the offenders) · report chain valid and BS
   balances · Suspense cleared · nothing posted past the year-end · locked
   period · opening balances · reconciliation continuity (an open item dated
-  inside a period already reconciled — LAP rule) · every posting account is on
+  inside a period already reconciled) · every posting account is on
   a report · today's snapshot.
 - AGENTS: run it when you pick up a file and again before reporting work
   finished. Report `error` items to the operator; do not work around them.
 
-## Flows — one side of the account (v132 — LAP doctrine)
+## Flows — one side of the account
 - "Debits and credits ARE the flows." The DEBIT side of a detailed AR is SALES
   BY CUSTOMER; the CREDIT side of a detailed AP is PURCHASES BY SUPPLIER; the
   debit side of inventory is purchases and the credit side is cost of sales.
@@ -548,29 +810,30 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
   (`app._column_slots`), so a column type cannot exist in one and not the other.
 - Flows ripple up the total-to chain exactly as a net balance does, so a
   sub-ledger's debit flow reaches its controlling account.
-- BOOMERANGS ARE EXCLUDED from both sides (LAP doctrine): an item and its
+- BOOMERANGS ARE EXCLUDED from both sides: an item and its
   cross-item on the SAME account net to zero and are not a flow — counting them
   would inflate both sides by the same invented amount. Detected structurally:
   one transaction, one account, both signs. The net is unaffected either way.
 
-## Single-Instance Lock (v106; v130 made the refusal a door)
-- ONE opener per set of books, DOS style. Opening creates <books>.db.lock
+## Single-Instance Lock
+- ONE opener per set of books. Opening creates <books>.db.lock
   (pid/host/prog/started/port) beside the file; a second opener — another Grid
   window, CLI, MCP agent, or another machine — is REFUSED with an error naming
   the holder. Close the holder first (web /close, CLI exit, MCP server stop).
 - Same-host stale locks (crashed process) self-heal on next open, silently. That
   is the ordinary crash and it never reaches a human.
-- v130 — a lock that CANNOT self-heal is no longer a dead end. models raises
+- A lock that CANNOT self-heal is not a dead end. models raises
   BooksLocked (still a ValueError) carrying .state/.headline/.detail/.door/
   .warn/.pid/.host/.prog/.started/.port, and every interface offers one door:
     • state 'running' (live PID, this machine) → the fix is to CLOSE that
       session, not to clear its lock. The web F3 knocks on the port recorded in
       the lock file (/api/quit → formal close, WAL folded in, lock released) and
       only falls back to clearing if it will not answer.
-    • state 'foreign' (another machine — INCLUDING a lock a file-sync such as
-      Box copied in from a PC that crashed) → F3 clears it, after a warning that
+    • state 'foreign' (another machine — including a stale lock synced from a
+      machine that crashed) → F3 clears it, after a warning that
       two live openers means two forks.
-  Web: /open renders the lock screen; F3 or the button = /open?path=..&force=1.
+  Web: /open renders the lock screen; F3 or the button submits POST /open
+  (with force=1 and the session CSRF token; bare GET ?force=1 is refused).
   A locked file at boot lands the window on /locked?path=.. instead of erroring.
   CLI: `open <path> --force`, or `cli.py <books.db> --force <command>`.
   MCP: lock_status(db_path) reports the holder; clear_lock(db_path, confirm)
@@ -584,15 +847,18 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
 - Agents: a lock is never yours to clear. Report the holder from lock_status and
   ask the human. clear_lock refuses without their confirmation, by design.
 
-## Working-Paper References & Lead Sheets (v107)
+## Working-Paper References & Lead Sheets
 - REF MARKS (the red pencil): every report has a Ref column between Description
   and the left-most amount column. Right-click a line -> Reference... to
   set/edit (blank removes). Stored in report_items.ref_mark; renders red on
   screen AND on printed statements (column omitted when no marks). MCP:
   set_ref_mark(db, report, account, mark).
 - LEAD SHEETS: accounts carry a leadsheet code (A, B-1, E-1 - practice
-  convention; mirrors GIFI mapping). Set via the LS button on any ledger, or
-  MCP set_leadsheet. "Leads" in the topbar -> per-code lead sheet: accounts
+  convention; mirrors GIFI mapping). Set on the Chart, the L/S cell on
+  any report, the LS button on any ledger, CLI `leadsheet <acct> <code|clear>`
+  (`leadsheet` alone lists every account's lead sheet beside its GIFI,
+  `leadsheet missing`, `leadsheet show [code]`), or MCP set_leadsheet
+  (chart_classification = the Chart, headless). "Leads" in the topbar -> per-code lead sheet: accounts
   with CY / PY / $chg / %chg, BS accounts as closing balances, IS accounts as
   fiscal-year activity, with totals. MCP leadsheet_report(db[, code]).
 - Agent use: mark every material statement line with the working paper that
@@ -600,7 +866,134 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
   the statement caption. Supporting documents live in the client's folder —
   reference them BY the mark (e.g. "E-1.1 = PBCdocs/RBC_YE_stmt.pdf" in notes).
 
-## Working Papers (v109 — the weave, CaseWare-2009 tree)
+## GIFI codes (standard, never forced)
+- Every REAL (posting) account should carry the CRA GIFI code the T2 files it
+  on, alongside its lead-sheet letter: the letter picks the working paper, the
+  code files the T2, and assigned together each checks the other. A TOTAL
+  takes no code (refused): its figure is the sum of the codes under it.
+- PRECEDENCE: if the PRIOR-YEAR T2 is available, use the code that
+  T2 used for each account: gifi load <map.csv> (account,code per row; name or
+  account number), all or nothing. Do not "correct" it to a fresh choice; the
+  filed return is the precedent. Only where there is no PY T2 (new client,
+  new account) choose yourself.
+- BEST PRACTICE: give the code when you create the account
+  (addaccount ... --gifi 8910, MCP add_account gifi_code). Choose from the
+  CRA list, never from memory: the exact item, else the most appropriate,
+  else the block's generic item (gifi find <word>; MCP list_gifi_codes shows
+  each hit's generic). Not sure? Leave it uncoded and ask. An uncoded account
+  is a question; a wrong code files and nobody looks at it again.
+- The authority is gifi.py: RC4088 Rev. 23 in full (766 items) =
+  models.GIFI_CODES. models.validate_gifi refuses a code not on it and a CRA
+  total (2599, 8299, 9368 ...: gifi.TOTALS).
+- A group passes on its code: a new account placed in a group takes the
+  group's code only when EVERY account already in it shares one (customers
+  under AR = 1060, suppliers under AP = 2620). A mixed group (expenses)
+  passes on nothing. setupar/setupap customers start at 1060 / 2620.
+- Never forced: posting to an uncoded account works. check_books
+  "GIFI coded" names every account with a balance and no usable code
+  (suspense has its own check; a clearing account netting to zero needs no
+  code). The GIFI export REFUSES, naming them, rather than file a T2 short.
+- Export: CLI  gifi export [to] [from] [--json gifi.json]  / MCP gifi_export.
+  Balance sheet AT 'to'; income for the fiscal year ending 'to'. Retained
+  earnings is computed (no closing entries): 3600 = 3849, and
+  3660 start + 3680 net income + 3700 dividends (+ 3740) = 3849.
+- Whole dollars FOOT as filed, anchored on RETAINED EARNINGS.
+  3849 = 3600 = the book's closing RE rounded once (never moves);
+  3660 = opening RE rounded; 3680 = 3849 - 3660 - the schedule (3700 ...).
+  Every other item rounds once, half up (2,852.50 -> 2,853). The leftover
+  dollar or two is PLUGGED and printed: S125 to SERVICE CHARGES (8710, else
+  8715, else farm 9805, else a new 8710), S100 to CASH (the biggest cash
+  line). The printout shows ledger and filed columns. Never fix a GIFI
+  figure by hand.
+- Suspense STOPS the export, coded or not: any suspense account with
+  money in the year (S125) or at the year-end (balance sheet) refuses it.
+  A code on suspense never files it. Clear suspense first.
+- TWO-SIDED balances: an account whose balance can sit on either side
+  carries a pair, one asset and one liability code:
+      gifi IC.HOLDCO 1403 --else 2860     due to (from) a related company
+      gifi SH.LOAN 2781 --else 1301       shareholder loan
+      gifi BANK.CHQ 1000 --else 2600      bank that can go into overdraft
+  The export files a debit balance on the asset code and a credit balance on
+  the liability code. With one code, a flipped balance would file as a
+  negative asset.
+- CLI: gifi | gifi missing | gifi find <word|code> | gifi <acct> <code|clear>
+  [--else <code>] | gifi load <csv>. Web: the Chart, the GIFI cell on
+  any report, or the GIFI button on a ledger (posting accounts only; the else
+  code is set from the CLI/MCP, the Chart shows it).
+
+## One door for the browser too
+- Dates: models.normalize_date(s, fmt='auto'|'MDY'|'DMY'|'YMD') is THE reader
+  (the browser's own parser is gone). nn/nn/yyyy is month-first unless that is
+  impossible (31/12/2025); two-digit years 00-68 = 2000s, 69-99 = 1900s. Every
+  import reads a FILE one way (models.detect_date_format), so a day-first file
+  is day-first on the 5th as on the 31st.
+- models.date_fence_error = lock + ceiling for every path that sets a date.
+  update_transaction: the new date gets the whole fence, and an entry whose
+  CURRENT date is locked cannot be edited (it could be moved out before).
+- A memo line (one line, zero) has its own door, models.add_memo_line: fenced,
+  never on a total account; the browser refuses typing an amount onto one.
+- Tools → Import data = models.import_grid_data: all or nothing, one data-
+  batch, reconciled tags carried.
+
+## Doors an agent does not have (browser vs CLI/MCP)
+Every browser write was matched against the CLI and MCP. These stay
+browser-only on purpose; when a job needs one, say so EARLY and hand back:
+- Working papers, folders and SIGN-OFFS (humans sign; an agent never does),
+  the doc-on-file flag, reference marks (MCP set_ref_mark has them, CLI not).
+- Statement LAYOUT beyond placing accounts: adding label/total lines,
+  separators, sorting, reordering reports, column set-ups (cascade dates).
+  (Accounts themselves: addaccount / placeaccount / moveaccount / delaccount.
+  Headings, rules and totals: reportlines / addline / delline / editline / deltotal;
+  one link: unlinktotal; a whole report: delreport.)
+- Options: library folder, operator name, GST code for F8/F9, Stripe procedure.
+- F8/F9 GST split of an EXISTING entry on the same account (recode with a tax
+  code splits while moving it to another account).
+- Clone a client file; Tools → Import data / structure (Grid JSON files);
+  the CaseWare AJE screen (CLI importaje / MCP import_aje do native IIF/Venice import).
+- Multi-select delete (CLI: delete one id at a time; unimport removes a batch).
+
+## One GST rate
+- models.tax_split(gross, code, 'paid'|'collected') is THE sales-tax split:
+  tax = gross x rate / (100 + rate), from the TAX CODE. The import rules,
+  recode, reclassify_suspense, and the browser's F8/F9 and quick-entry GST tick
+  all use it. The browser's shortcuts take their code from Options → Sales tax
+  (models.gst_code(); not chosen = the code matching the old 5/105 setting,
+  else G5). Change a tax code's rate and every door follows. There is no
+  second rate in Options any more.
+
+## The Chart — /chart, "Chart" in the topbar
+- Every posting account on one screen, grouped by the first report it is on
+  (report order, then line order), then "Not on any report": Account, Name,
+  Balance (BS at the working year-end, IS for the working year), Lead, GIFI,
+  and the CRA title. Click Lead to type a lead sheet; click GIFI to pick from
+  the CRA list (type a code or words, arrows + Enter, bottom row removes it).
+- "Only accounts that need a GIFI code" = check_books' GIFI coded rule
+  exactly (money in it, no code, not suspense) plus codes the T2 cannot use.
+- It exists so no account is unreachable: a subledger customer or an orphan
+  appears on no statement. models.chart_classification() is the data.
+- The lead-sheet and GIFI editors are ONE copy (templates/_classify.html, in
+  base.html) shared by the Chart, every report and the ledger header. A
+  refusal or an unreachable server is an alert; the cell changes only once
+  Grid says it saved.
+
+## Intercompany
+- One account per related company, both directions in it, described
+  "Due to (from) <Company name>" (e.g. IC.HOLDCO). Never split it into a
+  due-to and a due-from account. GIFI as a pair (1403 --else 2860).
+- It must agree with the matching account in the related company's books:
+  equal and opposite. Link it once:
+      interco link IC.HOLDCO ACME001 IC.OPCO
+  (the book is the client ID, matched to a library folder "... (ACME001)";
+  or a folder; or a books.db inside GRIDTRX_WORKSPACE). The other books are only ever READ.
+- interco [<account> [as-of]] lists both balances and the reconciling items:
+  each entry matched to the opposite entry within 7 days, what is left is in
+  transit or missing on one side. check_books "Intercompany <account>" says
+  whether each linked pair agrees.
+- A related company whose books are not here: reconcile to its confirmation
+  with  reconcile <account> clear <confirmation date> <line ids>.
+- MCP: interco_link, interco_reconcile, load_gifi_map, set_gifi(gifi_code_else).
+
+## Working Papers (folder tree)
 - The manager is a FOLDER TREE: 'Engagement File' root (always exists) with
   standard sections Assets / Liabilities and Equity / Income Statement (seeded
   on fresh files; user can add/remove). Papers live inside folders; adding
@@ -611,10 +1004,10 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
   paper's ref, in which case clicking it OPENS that paper's file in the local
   viewer. Match+no-file or no match = falls back to editing the text.
 
-## Working Papers (v108 — the weave)
+## Working Papers (index)
 - /workpapers = the working-paper file: Ref | Description | File | Prep. By
   (blue) | Rev. By (purple) | Print. LINKS ONLY — paths are RELATIVE to the
-  client folder (survives archive/move/Box/Linux); Grid never stores documents.
+  client folder (survives archive/move/sync/Linux); Grid never stores documents.
 - Rows without a path are placeholders (CaseWare-style). The click contract:
   SINGLE-CLICK selects a paper (nothing else happens), DOUBLE-CLICK opens the
   document in the local OS viewer — or goes hunting for the file if the row is
@@ -624,24 +1017,38 @@ GridTRX carries forward proven conventions from legacy accounting programs (LAP)
 - The completeness check is silent when the file is clean: a status line appears
   only when something is off (papers with no file, marks with no paper,
   unindexed documents, unprepared papers, no operator set).
-- Browse… (v110) pops the OPERATING SYSTEM's own file navigator on the machine
+- Browse… pops the OPERATING SYSTEM's own file navigator on the machine
   running Grid — Explorer / Finder / zenity — and stores what you pick as a
   path relative to the client folder. A file OUTSIDE the client folder is
   refused: copy it in first (that is what keeps links portable). Clicking the
   File cell of a placeholder opens the same navigator. Linked documents carry
   a file-type stamp (PDF red, XLSX green, DOC blue).
-- Statement Ref marks (v107) click through to their working paper.
-- L/S column (v113): every report carries a lead-sheet column beside GIFI.
+- Statement Ref marks click through to their working paper.
+- L/S column: every report carries a lead-sheet column beside GIFI.
   Click a line, type up to 3 characters, Enter. Deliberately dumb — a letter
-  (A, B, V) or the old section numbers (20 revenue, 30 cost of sales); blank
+  (A, B, V) or section numbers (20 revenue, 30 cost of sales); blank
   by default, upper-cased on save. It writes `accounts.leadsheet`, the SAME
   field as the LS button and MCP set_leadsheet, so /leadsheets picks it up.
 - Sign-offs: the HUMAN signs via the GUI — initials come from the per-install
-  user set on the Library screen ("Cam Ware" → CW). AGENTS sign via MCP
-  sign_workpaper with their own initials (e.g. GEM) — agent = preparer,
+  user set on the Library screen ("Jane Doe" → JD). AGENTS sign via MCP
+  sign_workpaper with their own initials (e.g. AI) — agent = preparer,
   human = reviewer, old-school blue/purple discipline.
 - MCP: add_workpaper, sign_workpaper, workpaper_index (returns the papers +
   the completeness check: marks without paper, papers without file, unindexed
   files, unprepared). Run the check before calling an engagement done.
 - Rollforward: papers are per-FY — a new fiscal year starts with an empty
   index against the same folder.
+
+## Invoicing (Analog PDF or Agent-Automated)
+- An invoice is a posted AR transaction rendered to PDF, never a separate database.
+- Doors:
+  - Company defaults (meta `invoice_settings`): CLI `invoicesettings`, MCP `set_invoice_settings`, GUI `/invoices`.
+  - Customer contact (meta `contact_<acct_id>`): CLI `contact <acct>`, MCP `get_contact` / `set_contact`.
+  - Create & post + render PDF in one call: MCP `create_invoice`, GUI `/invoices` (`POST /invoices/create`).
+  - Render an existing posted AR entry to PDF + handoff JSON: CLI `invoice <txn_id> [--pay-url URL] [--due YYYY-MM-DD] [--note TEXT] [--customer ACCT] [--out FILE] [--json]`, MCP `generate_invoice`.
+  - Custom sales tax codes: CLI `taxcode <CODE> <rate> --collected <ACCT> --create`, MCP `save_tax_code(..., auto_create=True)`, GUI Rules → Tax Codes.
+- Zero email credentials or payment SDKs live in GridTRX. Automated 3-step flow:
+  1. Create/post the AR entry (`create_invoice` or `post_transaction`/`post_batch`).
+  2. Optionally create a Stripe/PayPal payment link externally and pass `pay_url`.
+  3. Hand the returned `email_draft` + `pdf_path` to the user's Gmail/Outlook MCP (or attach `pdf_path` manually).
+- `create_invoice`, `generate_invoice`/`invoice`, and `export_writeup`/`exportwriteup` all enforce `GRIDTRX_WORKSPACE` on CLI and MCP (refusing before posting on `create_invoice`).

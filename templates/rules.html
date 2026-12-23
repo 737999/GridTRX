@@ -47,7 +47,7 @@
     <thead><tr><th>Keyword</th><th>Account</th><th>Tax</th><th>Pri</th><th>Notes</th><th></th></tr></thead>
     <tbody>
     {% for r in rules %}
-    <tr style="cursor:pointer" onclick="editRule({{ r.id }}, '{{ r.keyword|e }}', '{{ r.account_name|e }}', '{{ r.tax_code|e }}', {{ r.priority }}, '{{ r.notes|e }}')">
+    <tr style="cursor:pointer" onclick="editRule({{ r.id|tojson|forceescape }}, {{ r.keyword|tojson|forceescape }}, {{ r.account_name|tojson|forceescape }}, {{ r.tax_code|tojson|forceescape }}, {{ r.priority|tojson|forceescape }}, {{ r.notes|tojson|forceescape }})">
       <td class="mono">{{ r.keyword }}</td>
       <td class="mono">{{ r.account_name }}</td>
       <td class="mono">{{ r.tax_code or '—' }}</td>
@@ -94,7 +94,7 @@
     <thead><tr><th>Code</th><th>Description</th><th>Rate</th><th>Collected</th><th>Paid</th><th></th></tr></thead>
     <tbody>
     {% for tc in tax_codes %}
-    <tr style="cursor:pointer" onclick="editTax('{{ tc.id|e }}', '{{ tc.description|e }}', {{ tc.rate_percent }}, '{{ tc.collected_account|e }}', '{{ tc.paid_account|e }}')">
+    <tr style="cursor:pointer" onclick="editTax({{ tc.id|tojson|forceescape }}, {{ tc.description|tojson|forceescape }}, {{ tc.rate_percent|tojson|forceescape }}, {{ tc.collected_account|tojson|forceescape }}, {{ tc.paid_account|tojson|forceescape }})">
       <td class="mono">{{ tc.id }}</td>
       <td>{{ tc.description }}</td>
       <td class="mono">{{ tc.rate_percent }}%</td>
@@ -110,13 +110,17 @@
   <div class="add-row">
     <form method="post" action="/tax/save">
       <div class="form-row">
-        <div class="fg"><label>Code</label><input type="text" name="code_id" id="tax_code" placeholder="G5" required style="width:50px;text-transform:uppercase"></div>
-        <div class="fg"><label>Description</label><input type="text" name="description" id="tax_desc" placeholder="GST 5%" style="width:100px"></div>
-        <div class="fg"><label>Rate %</label><input type="number" name="rate_percent" id="tax_rate" step="0.01" value="5" style="width:60px"></div>
-        <div class="fg"><label>Collected Acct</label><input type="text" name="collected_account" id="tax_coll" value="GST.OUT" style="width:80px"></div>
-        <div class="fg"><label>Paid (ITC) Acct</label><input type="text" name="paid_account" id="tax_paid" value="GST.IN" style="width:80px"></div>
+        <div class="fg"><label>Code</label><input type="text" name="code_id" id="tax_code" placeholder="TX" required style="width:55px;text-transform:uppercase"></div>
+        <div class="fg"><label>Description</label><input type="text" name="description" id="tax_desc" placeholder="Sales Tax 8.25%" style="width:120px"></div>
+        <div class="fg"><label>Rate %</label><input type="number" name="rate_percent" id="tax_rate" step="0.01" value="5" style="width:65px"></div>
+        <div class="fg"><label>Collected Acct</label><input type="text" name="collected_account" id="tax_coll" placeholder="TAX.OUT" style="width:90px"></div>
+        <div class="fg"><label>Paid Acct (opt)</label><input type="text" name="paid_account" id="tax_paid" placeholder="TAX.IN" style="width:90px"></div>
         <div class="fg"><label>&nbsp;</label><button type="submit" class="btn btn-sm btn-primary">Save</button></div>
       </div>
+      <label style="display:inline-flex;align-items:center;gap:5px;margin-top:6px;font-size:11px;color:var(--muted);cursor:pointer">
+        <input type="checkbox" name="auto_create" value="1" checked style="width:auto">
+        Auto-create new tax account on Balance Sheet if it doesn't exist yet
+      </label>
     </form>
   </div>
 </div>
@@ -158,7 +162,7 @@ function resetRuleForm() {
     const r = await fetch('/api/account-search?q=' + encodeURIComponent(q));
     const accts = await r.json();
     dd.innerHTML = accts.map(a =>
-      `<div data-n="${a.name}" style="padding:3px 6px;cursor:pointer;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${a.name}</b><span style="color:var(--muted)">${a.description||''}</span></div>`
+      `<div data-n="${esc(a.name)}" style="padding:3px 6px;cursor:pointer;display:flex;justify-content:space-between;color:var(--text)" onmouseover="this.style.background='var(--sel)'" onmouseout="this.style.background=''"><b>${esc(a.name)}</b><span style="color:var(--muted)">${esc(a.description)}</span></div>`
     ).join('');
     ahi = -1;
     dd.style.display = accts.length > 0 ? 'block' : 'none';

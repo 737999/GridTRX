@@ -50,7 +50,7 @@
         {% if acct.report_name %}
           <span style="color:var(--text-muted)">{{ acct.report_name }}</span>
         {% else %}
-          <button class="btn-place" onclick="event.stopPropagation(); openPlace('{{ acct.id }}', '{{ acct.name }}', '{{ acct.normal_balance }}')" title="This account is not on any report — click to place it">
+          <button class="btn-place" onclick="event.stopPropagation(); openPlace({{ acct.id|string|tojson|forceescape }}, {{ acct.name|tojson|forceescape }}, {{ acct.normal_balance|tojson|forceescape }})" title="This account is not on any report — click to place it">
             ⚠ Place
           </button>
         {% endif %}

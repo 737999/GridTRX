@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}Audit log{% endblock %}
+{% block content %}
+<h1 style="font-size:16px;margin:0 0 4px">Audit log <span style="font-weight:normal;color:var(--muted);font-size:13px">— {{ company }}</span></h1>
+<div style="font-size:12px;color:var(--muted);margin-bottom:8px">
+  Every change made through GridTRX, who made it and through which door, newest first.
+  Rows are only ever added. It guards GridTRX's doors, not the file: anyone who can
+  write the books file directly can go around it.
+</div>
+<form method="get" style="display:flex;gap:6px;align-items:center;font-size:12px;margin-bottom:8px">
+  <label>Who</label>
+  <select name="who" style="font-family:var(--mono);font-size:12px">
+    <option value="">everyone</option>
+    {% for u in users %}<option value="{{ u.initials }}" {% if who == u.initials %}selected{% endif %}>{{ u.initials }} {{ u.name }}</option>{% endfor %}
+  </select>
+  <label>Txn #</label><input type="text" name="txn" value="{{ txn }}" style="width:70px;font-family:var(--mono);font-size:12px">
+  <label>Action</label>
+  <select name="action" style="font-size:12px">
+    <option value="">all</option>
+    {% for a in actions %}
+    <option value="{{ a }}" {% if action == a %}selected{% endif %}>{{ a }}</option>{% endfor %}
+  </select>
+  <button type="submit" class="btn btn-sm">Show</button>
+  {% if who or txn or action %}<a href="{{ url_for('audit_page') }}" class="btn btn-sm">Clear</a>{% endif %}
+</form>
+<table style="width:100%;border-collapse:collapse;font-size:12px;font-family:var(--mono)">
+  <tr style="text-align:left;color:var(--muted);font-size:10px;text-transform:uppercase">
+    <th style="padding:3px 6px;width:130px">When</th><th style="width:40px">Who</th>
+    <th style="width:50px">Door</th><th style="width:80px">Action</th><th>What</th></tr>
+  {% for r in rows %}
+  <tr style="border-top:1px solid var(--border-light)">
+    <td style="padding:3px 6px;white-space:nowrap">{{ r.at }}</td>
+    <td title="{{ r.user_id }} ({{ r.role }})"><b>{{ r.initials or '--' }}</b></td>
+    <td>{{ r.door }}</td>
+    <td>{{ r.action }}</td>
+    <td style="white-space:normal">{% if r.txn_id %}<a href="{{ url_for('edit_transaction', txn_id=r.txn_id) }}" style="color:var(--accent)">#{{ r.txn_id }}</a> {% endif %}{{ r.summary }}</td>
+  </tr>
+  {% else %}
+  <tr><td colspan="5" style="padding:12px 6px;color:var(--muted)">Nothing logged{% if who or txn or action %} for that filter{% endif %}.</td></tr>
+  {% endfor %}
+</table>
+{% endblock %}

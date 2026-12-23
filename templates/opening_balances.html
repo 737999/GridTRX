@@ -326,9 +326,9 @@
       const el = document.createElement('div');
       el.style.cssText = 'padding:3px 8px;cursor:pointer;display:flex;gap:8px';
       el.dataset.n = a.name;
-      el.innerHTML = '<b style="font-family:var(--mono);min-width:88px">' + a.name +
+      el.innerHTML = '<b style="font-family:var(--mono);min-width:88px">' + esc(a.name) +
                      '</b><span style="color:var(--muted);overflow-wrap:anywhere">' +
-                     (a.description || '') + '</span>';
+                     esc(a.description) + '</span>';
       el.addEventListener('mousedown', function (ev) {
         ev.preventDefault(); inp.value = a.name; hideDD(); recalc(); go(inp, 0, +1);
       });

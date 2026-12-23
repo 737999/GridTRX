@@ -42,11 +42,14 @@
       font-size:10px; color:var(--bar-accent); text-decoration:none; margin-right:10px;
       font-family:var(--mono); }
     .topbar a { color:var(--bar-text); text-decoration:none; padding:4px 8px;
-      font-size:11px; }
+      font-size:11px; white-space:nowrap; }
+    /* A narrow window shortens the company name, never wraps the menu. */
+    .topbar .co { color:var(--bar-accent); font-size:10px; margin-right:8px; min-width:0;
+      white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .topbar a:hover { color:#fff; background:rgba(255,255,255,.1); }
     .topbar .spacer { flex:1; }
-    /* v114 — THE close control. One red button, top-right, mirroring Grid-XB:
-       it closes the books properly (WAL checkpoint + lock release) and lands you
+    /* The close control: one red button, top-right.
+       It closes the books properly (WAL checkpoint + lock release) and lands you
        back at the library. There is no second "stop Grid" link beside it — that
        was two controls that looked like one job; shutting the window stops the
        server on its own (the pagehide path below). */
@@ -69,6 +72,7 @@
     .flash { padding:4px 10px; margin-bottom:6px; border-radius:2px; font-size:11px; border:1px solid; }
     .flash-success { background:var(--flash-ok); color:#3c763d; border-color:#d6e9c6; }
     .flash-error { background:var(--flash-err); color:#a94442; border-color:#ebccd1; }
+    .flash-warning { background:#fcf3e0; color:#8a5a00; border-color:#ecd9a8; }
 
     table { width:100%; border-collapse:collapse; font-size:11px; background:var(--surface); }
     thead th { text-align:left; padding:3px 6px; font-weight:700; font-size:10px;
@@ -138,6 +142,7 @@
     }
     html.dark .flash-success { color:#6aaa6a; border-color:#2a4a2a; }
     html.dark .flash-error { color:#cc8888; border-color:#4a2020; }
+    html.dark .flash-warning { background:#33280f; color:#d9b66a; border-color:#5a4720; }
 
     @media print {
       .topbar, .breadcrumb, .toolbar, .btn { display:none !important; }
@@ -147,6 +152,12 @@
   </style>
   <script>if (localStorage.getItem('grid-dark') === '1') document.documentElement.classList.add('dark');</script>
   <script>
+  // Book data (names, descriptions, imported text) is never markup: every
+  // value a script writes into innerHTML goes through esc() first (v179).
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"'`]/g, c =>
+      ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;','`':'&#96;'})[c]);
+  }
   // ── Fit a pane to what is LEFT of the window ─────────────────────────────
   // A screen with a pinned header and a pinned footer must size itself to the
   // viewport, so the main window never scrolls and the footer is never cut off
@@ -185,6 +196,7 @@
     {% if g.get('rpt_is') %}<a href="/report/{{ g.rpt_is }}">Income Stmt</a>{% endif %}
     {% if g.get('rpt_aje') %}<a href="/report/{{ g.rpt_aje }}">AJE</a>{% endif %}
     <a href="{{ url_for('trial_balance') }}">Trial Bal</a>
+    <a href="{{ url_for('chart_page') }}" title="Chart of accounts: every account's lead sheet and GIFI code, a click to change">Chart</a>
     <a href="{{ url_for('leadsheets_page') }}">Leads</a>
     {# Papers (the Engagement File tree) is HIDDEN, not removed — v137. Grid is
        not a document manager; CaseWare owns write-up and document creation. The
@@ -192,6 +204,7 @@
        lead-sheet groupings above. The routes and data are untouched, so this is
        one line away from coming back if it is ever wanted. #}
     <a href="{{ url_for('search') }}">Search</a>
+    <a href="{{ url_for('invoices_page') }}">Invoices</a>
     <a href="{{ url_for('csv_import') }}">Import</a>
     <a href="{{ url_for('import_rules_page') }}">Rules</a>
     <a href="{{ url_for('reports_page') }}">Reports</a>
@@ -199,7 +212,7 @@
     <span class="spacer"></span>
     {% if g.get('proof_cents') is not none and g.get('company_name') %}
       {% if g.proof_cents == 0 %}
-    <a href="{{ url_for('check_books_page') }}" style="color:#4a4;font-size:10px;margin-right:8px;font-family:var(--mono);padding:0" title="PROOF — sum of all debits and credits. Always 0.00 in a healthy set of books (GL-PROOF). Click to check the books.">PROOF 0.00</a>
+    <a href="{{ url_for('check_books_page') }}" style="color:#4a4;font-size:10px;margin-right:8px;font-family:var(--mono);padding:0" title="PROOF — sum of all debits and credits. Always 0.00 in a healthy set of books. Click to check the books.">PROOF 0.00</a>
       {% else %}
     <a href="{{ url_for('check_books_page') }}" style="color:#c33;font-size:10px;margin-right:8px;font-weight:bold;font-family:var(--mono);padding:0" title="PROOF is OFF — the books do not balance. Click to check the books.">PROOF {{ g.proof_cents|money }} ✗</a>
       {% endif %}
@@ -207,12 +220,14 @@
     {% if g.get('unmapped_count') and g.unmapped_count > 0 %}
     <span style="color:#cc4444;font-size:10px;margin-right:8px;font-weight:bold" title="Accounts with balances not on BS or IS">{{ g.unmapped_count }} unmapped</span>
     {% endif %}
-    {% if g.get('company_name') %}<span style="color:var(--bar-accent);font-size:10px;margin-right:8px">{{ g.company_name }}{% if g.get('fiscal_display') %} · FYE {{ g.fiscal_display }}{% endif %}</span>{% endif %}
+    {% if g.get('company_name') %}<span class="co" title="{{ g.company_name }}">{{ g.company_name }}{% if g.get('fiscal_display') %} · FYE {{ g.fiscal_display }}{% endif %}</span>{% endif %}
     <label style="display:inline-flex;align-items:center;gap:3px;cursor:pointer;font-size:10px;color:var(--bar-text);margin-right:6px" title="Dark Mode">
       <input type="checkbox" id="darkToggle" style="margin:0;cursor:pointer" onchange="let d=this.checked;document.documentElement.classList.toggle('dark',d);localStorage.setItem('grid-dark',d?'1':'0');">
       <span>Dark</span>
     </label>
     <a href="{{ url_for('settings') }}">Options</a>
+    {% if g.get('who') %}<a href="{{ url_for('audit_page') }}" style="font-family:var(--mono);font-weight:700"
+       title="You are {{ g.who.name }} ({{ g.who.initials }}, {{ g.who.id }}). Every change you make is stamped with this. Click for the audit log.">{{ g.who.initials }}</a>{% endif %}
     {% if g.get('company_name') %}<a href="/close" id="close-to-library" class="close-to-library"
        title="Close these books properly and go back to the library">✕ Close to Library</a>{% endif %}
   </nav>
@@ -229,6 +244,7 @@
   </main>
 
   {% block scripts %}{% endblock %}
+  {% include "_classify.html" %}
   <script>document.getElementById('darkToggle').checked = document.documentElement.classList.contains('dark');</script>
 
 </body>
