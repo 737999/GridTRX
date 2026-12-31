@@ -3099,8 +3099,19 @@ def api_unpin(pin_id):
 def trial_balance():
     if not models.get_db_path():
         return redirect(url_for('library'))
-    as_of = request.args.get('as_of', '')
-    accounts, total_dr, total_cr = models.get_trial_balance(as_of or None)
+    as_of = request.args.get('as_of', '').strip()
+    view = request.args.get('view', 'summary').strip().lower()
+    if view not in ('summary', 'detail'):
+        view = 'summary'
+    if view == 'detail':
+        accounts, total_dr, total_cr = models.get_trial_balance(as_of or None)
+        subledgers = []
+    else:
+        tb = models.get_control_trial_balance(as_of or None)
+        accounts = tb['rows']
+        total_dr = tb['total_dr']
+        total_cr = tb['total_cr']
+        subledgers = tb['subledgers']
     company = models.get_meta('company_name', 'My Books')
     reports = models.get_reports()
     # Find accounts mapped to BS or IS (directly or via total-to chain)
@@ -3108,7 +3119,7 @@ def trial_balance():
     return render_template('trial_balance.html', accounts=accounts,
                          total_dr=total_dr, total_cr=total_cr,
                          as_of=as_of, company=company, reports=reports,
-                         mapped_ids=mapped_ids)
+                         mapped_ids=mapped_ids, view=view, subledgers=subledgers)
 
 # ─── Search ─────────────────────────────────────────────────────────
 
@@ -4835,16 +4846,55 @@ def export_ledger(account_id):
 @app.route('/export/trial-balance')
 def export_trial_balance():
     import csv, io
-    accounts, total_dr, total_cr = models.get_trial_balance()
+    if not models.get_db_path():
+        return redirect(url_for('library'))
+    as_of = request.args.get('as_of', '').strip()
+    view = request.args.get('view', 'summary').strip().lower()
+    fmt = request.args.get('fmt', 'csv').strip().lower()
+    detailed = (view == 'detail')
+    company = models.get_meta('company_name', 'My Books')
+
+    if fmt == 'pdf':
+        pdf_bytes = pdf_reports.tb_pdf(company, as_of=as_of or None, detailed=detailed)
+        resp = app.make_response(pdf_bytes)
+        resp.headers['Content-Type'] = 'application/pdf'
+        resp.headers['Content-Disposition'] = f'inline; filename=trial_balance{"_" + as_of if as_of else ""}.pdf'
+        return resp
+
     output = io.StringIO()
     writer = csv.writer(output)
-    writer.writerow(['Account', 'Number', 'Description', 'Debit', 'Credit'])
-    for a in accounts:
-        writer.writerow([a['name'], a['account_number'], a['description'],
-                        models.fmt_amount_plain(a['debit']) if a['debit'] else '',
-                        models.fmt_amount_plain(a['credit']) if a['credit'] else ''])
-    writer.writerow(['', '', 'TOTALS', models.fmt_amount_plain(total_dr),
-                    models.fmt_amount_plain(total_cr)])
+    if detailed:
+        accounts, total_dr, total_cr = models.get_trial_balance(as_of or None)
+        writer.writerow(['Account', 'Number', 'Description', 'Debit', 'Credit'])
+        for a in accounts:
+            writer.writerow([a['name'], a['account_number'], a['description'],
+                            models.fmt_amount_plain(a['debit']) if a['debit'] else '',
+                            models.fmt_amount_plain(a['credit']) if a['credit'] else ''])
+        writer.writerow(['', '', 'TOTALS', models.fmt_amount_plain(total_dr),
+                        models.fmt_amount_plain(total_cr)])
+    else:
+        tb = models.get_control_trial_balance(as_of or None)
+        writer.writerow(['Account', 'Number', 'Description', 'Report / Schedule', 'Debit', 'Credit'])
+        for a in tb['rows']:
+            ref = f"See Schedule {a['schedule_label']}" if a['is_control'] else a['report_name']
+            writer.writerow([a['name'], a['account_number'], a['description'], ref,
+                            models.fmt_amount_plain(a['debit']) if a['debit'] else '',
+                            models.fmt_amount_plain(a['credit']) if a['credit'] else ''])
+        writer.writerow(['', '', 'TOTALS', '', models.fmt_amount_plain(tb['total_dr']),
+                        models.fmt_amount_plain(tb['total_cr'])])
+        for sub in tb['subledgers']:
+            writer.writerow([])
+            writer.writerow([f"SUBLEDGER SCHEDULE: {sub['schedule_label']}",
+                             '', sub['schedule_desc'] or sub['control_desc'],
+                             f"Control: {sub['control_name']}", '', ''])
+            for la in sub['rows']:
+                writer.writerow([la['name'], la['account_number'], la['description'], sub['schedule_label'],
+                                models.fmt_amount_plain(la['debit']) if la['debit'] else '',
+                                models.fmt_amount_plain(la['credit']) if la['credit'] else ''])
+            writer.writerow(['', '', f"Schedule {sub['schedule_label']} Net (ties to {sub['control_name']})",
+                             '',
+                             models.fmt_amount_plain(sub['control_debit']) if sub['control_debit'] else '',
+                             models.fmt_amount_plain(sub['control_credit']) if sub['control_credit'] else ''])
     output.seek(0)
     return output.getvalue(), 200, {
         'Content-Type': 'text/csv',
@@ -5429,7 +5479,8 @@ def reports_page():
 
 @app.route('/reports/gl')
 def report_gl():
-    """Generate General Ledger report."""
+    """Generate General Ledger report (BS -> TRX -> IS with in-place Subledger
+    Control summaries and automatic trailing Subledger GL Schedules)."""
     if not models.get_db_path():
         return redirect(url_for('library'))
     
@@ -5439,50 +5490,93 @@ def report_gl():
     dr_cr_filter = request.args.get('filter', 'all')
     company = models.get_meta('company_name', 'My Books')
     
-    bs_ids = _get_bs_account_ids()
-    
-    # Get accounts in BS order then IS order
-    accounts = _get_report_account_order('BS') + _get_report_account_order('IS')
+    accounts, subledgers, bs_ids = pdf_reports.build_gl_plan()
     
     if fmt == 'csv':
-        return _gl_csv(accounts, bs_ids, begin, end, dr_cr_filter, company)
+        return _gl_csv(accounts, bs_ids, begin, end, dr_cr_filter, company, subledgers=subledgers)
     else:
         try:
-            return _gl_pdf(accounts, bs_ids, begin, end, dr_cr_filter, company)
+            return _gl_pdf(accounts, bs_ids, begin, end, dr_cr_filter, company, subledgers=subledgers)
         except Exception as e:
             flash(f'PDF error: {e}. Install reportlab: pip install reportlab', 'error')
             return redirect(url_for('reports_page'))
 
 
-def _gl_csv(accounts, bs_ids, begin, end, dr_cr_filter, company):
-    """Generate GL as CSV download."""
+def _gl_csv(accounts, bs_ids, begin, end, dr_cr_filter, company, subledgers=None):
+    """Generate GL as CSV download (including subledger control summaries and
+    trailing Subledger GL Schedule detail)."""
     import csv, io
     output = io.StringIO()
     w = csv.writer(output)
     w.writerow(['Account', 'Description', 'Date', 'Reference', 'Detail', 'Debit', 'Credit', 'Balance', 'Cross Account'])
     
-    for aid, aname, adesc in accounts:
-        is_bs = aid in bs_ids
-        opening, rows, closing = _build_account_detail(aid, aname, adesc, begin, end, is_bs, dr_cr_filter)
-        
+    sub_cache = {}
+    def _get_sub(ctrl):
+        cid = ctrl['control_id']
+        if cid not in sub_cache:
+            active = []
+            for la in ctrl['leaf_accounts']:
+                op, rws, cl = _build_account_detail(
+                    la['id'], la['name'], la['description'], begin, end, la['id'] in bs_ids, dr_cr_filter)
+                if rws or op != 0:
+                    active.append((la, op, rws, cl))
+            sub_cache[cid] = active
+        return sub_cache[cid]
+
+    def _write_acct(aid, aname, adesc, prebuilt=None):
+        if prebuilt is not None:
+            opening, rows, closing = prebuilt
+        else:
+            is_bs = aid in bs_ids
+            opening, rows, closing = _build_account_detail(aid, aname, adesc, begin, end, is_bs, dr_cr_filter)
         if not rows and opening == 0:
-            continue  # skip empty accounts
-        
-        # Opening balance row
+            return
         w.writerow([aname, adesc, begin or '', '', 'Opening Balance',
                     _fmt_money(opening) if opening > 0 else '',
                     _fmt_money(-opening) if opening < 0 else '',
                     _fmt_money(opening), ''])
-        
         for r in rows:
             w.writerow([aname, adesc, r['date'], r['ref'], r['desc'],
                         _fmt_money(r['debit']) if r['debit'] else '',
                         _fmt_money(r['credit']) if r['credit'] else '',
                         _fmt_money(r['balance']), r['cross']])
-        
-        # Closing balance row
         w.writerow([aname, adesc, end or '', '', 'Closing Balance', '', '', _fmt_money(closing), ''])
-        w.writerow([])  # blank row between accounts
+        w.writerow([])
+
+    for entry in accounts:
+        if len(entry) == 2 and entry[0] == '__control__':
+            ctrl = entry[1]
+            active = _get_sub(ctrl)
+            if not active:
+                continue
+            tot_op = sum(op for _, op, _, _ in active)
+            tot_dr = sum(r['debit'] for _, _, rws, _ in active for r in rws)
+            tot_cr = sum(r['credit'] for _, _, rws, _ in active for r in rws)
+            tot_cl = sum(cl for _, _, _, cl in active)
+            w.writerow([ctrl['control_name'], ctrl['control_desc'], begin or '', '',
+                        f"Opening Balance (Subledger Control — Schedule {ctrl['schedule_label']})",
+                        _fmt_money(tot_op) if tot_op > 0 else '',
+                        _fmt_money(-tot_op) if tot_op < 0 else '',
+                        _fmt_money(tot_op), ctrl['schedule_label']])
+            w.writerow([ctrl['control_name'], ctrl['control_desc'], end or '', '',
+                        f"Closing Balance (see Subledger Schedule {ctrl['schedule_label']} below; {len(active)} active account(s))",
+                        _fmt_money(tot_dr) if tot_dr else '',
+                        _fmt_money(tot_cr) if tot_cr else '',
+                        _fmt_money(tot_cl), ctrl['schedule_label']])
+            w.writerow([])
+        else:
+            aid, aname, adesc = entry
+            _write_acct(aid, aname, adesc)
+
+    for ctrl in (subledgers or []):
+        active = _get_sub(ctrl)
+        if not active:
+            continue
+        w.writerow([f"SUBLEDGER SCHEDULE: {ctrl['schedule_label']}",
+                    ctrl['schedule_desc'] or ctrl['control_desc'], '', '',
+                    f"Control Account: {ctrl['control_name']} ({ctrl['statement']})", '', '', '', ''])
+        for la, op, rws, cl in active:
+            _write_acct(la['id'], la['name'], la['description'], prebuilt=(op, rws, cl))
     
     resp = app.make_response(output.getvalue())
     resp.headers['Content-Type'] = 'text/csv'
@@ -5490,9 +5584,9 @@ def _gl_csv(accounts, bs_ids, begin, end, dr_cr_filter, company):
     return resp
 
 
-def _gl_pdf(accounts, bs_ids, begin, end, dr_cr_filter, company):
+def _gl_pdf(accounts, bs_ids, begin, end, dr_cr_filter, company, subledgers=None):
     """Generate GL as monospaced PDF — delegates to pdf_reports.gl_pdf."""
-    pdf_bytes = gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter)
+    pdf_bytes = gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter, subledgers=subledgers)
     resp = app.make_response(pdf_bytes)
     resp.headers['Content-Type'] = 'application/pdf'
     resp.headers['Content-Disposition'] = f'inline; filename=GL_{begin}_{end}.pdf'

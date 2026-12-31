@@ -78,13 +78,66 @@ def _short_date(d):
 
 
 def _get_bs_account_ids():
-    """Return set of account_ids that appear in the BS report."""
+    """Return set of account_ids that are Balance Sheet accounts (carry opening
+    balances across fiscal years): accounts directly on BS, all leaf accounts of
+    BS subledger controls (AR, AP.SUB, WIP, etc.), and TRX opening-RE accounts
+    such as RE.OB."""
     reports = models.get_reports()
     bs = next((r for r in reports if r['name'] == 'BS'), None)
-    if not bs:
-        return set()
-    items = models.get_report_items(bs['id'])
-    return {i['account_id'] for i in items if i['account_id']}
+    ids = set()
+    if bs:
+        items = models.get_report_items(bs['id'])
+        ids.update(i['account_id'] for i in items if i['account_id'])
+    for ctrl in models.get_subledger_controls():
+        if ctrl['statement'] == 'BS':
+            ids.add(ctrl['control_id'])
+            for la in ctrl['leaf_accounts']:
+                ids.add(la['id'])
+    trx = next((r for r in reports if r['name'] == 'TRX'), None)
+    if trx:
+        for i in models.get_report_items(trx['id']):
+            if i['account_id'] and (i['account_type'] or '') == 'posting':
+                ids.add(i['account_id'])
+    return ids
+
+
+def build_gl_plan():
+    """v204: Build the complete General Ledger print plan in statement order:
+      - BS posting accounts + in-place ('__control__', ctrl) markers
+      - TRX opening-RE posting accounts (e.g. RE.OB)
+      - IS posting accounts + any IS ('__control__', ctrl) markers
+      - Trailing subledger control definitions (so AR/AP/WIP detail is never dropped)
+      - Full bs_ids set (including BS subledger leaf accounts so opening balances carry)
+
+    Returns (main_entries, subledger_controls, bs_ids)."""
+    controls = models.get_subledger_controls()
+    ctrl_by_id = {c['control_id']: c for c in controls}
+    claimed_leaf_ids = {la['id'] for c in controls for la in c['leaf_accounts']}
+
+    reports = models.get_reports()
+    by_name = {(r['name'] or '').upper(): r for r in reports}
+    seen_ids = set()
+    main_entries = []
+
+    def _walk(rname):
+        rpt = by_name.get(rname)
+        if not rpt:
+            return
+        for item in models.get_report_items(rpt['id']):
+            aid = item['account_id']
+            if not aid or aid in seen_ids:
+                continue
+            if aid in ctrl_by_id:
+                seen_ids.add(aid)
+                main_entries.append(('__control__', ctrl_by_id[aid]))
+            elif (item['account_type'] or '') == 'posting' and aid not in claimed_leaf_ids:
+                seen_ids.add(aid)
+                main_entries.append((aid, item['acct_name'] or '', item['acct_desc'] or ''))
+
+    _walk('BS')
+    _walk('TRX')
+    _walk('IS')
+    return main_entries, controls, _get_bs_account_ids()
 
 
 def _get_report_account_order(report_name):
@@ -361,16 +414,19 @@ def report_pdf(company, report_name, col_labels, col_types, rows, hide_zero=Fals
     return buf.read()
 
 
-def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
+def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all', subledgers=None):
     """Generate General Ledger as monospaced PDF.
 
     Args:
         company: Company name.
-        accounts: List of (account_id, acct_name, acct_desc).
-        bs_ids: Set of account_ids on the Balance Sheet.
+        accounts: List of (account_id, acct_name, acct_desc), optionally mixed with
+                  ('__control__', control_dict) markers from build_gl_plan().
+        bs_ids: Set of account_ids on the Balance Sheet (including BS subledger leaves).
         begin: Start date (YYYY-MM-DD) or ''.
         end: End date (YYYY-MM-DD) or ''.
         dr_cr_filter: 'all', 'debit', or 'credit'.
+        subledgers: Optional list of subledger control dicts to append as dedicated
+                    trailing Subledger GL Schedule sections.
 
     Returns:
         bytes — the PDF content.
@@ -400,6 +456,7 @@ def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
 
     y = ph - margin
     page_num = 1
+    header_subtitle = 'General Ledger'
 
     begin_s = _short_date(begin) if begin else 'Start'
     end_s = _short_date(end) if end else 'Current'
@@ -407,7 +464,7 @@ def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
     def header():
         nonlocal y
         c.setFont(font_b, 8)
-        c.drawString(margin, ph - margin + 5, f'{company} \u2014 General Ledger')
+        c.drawString(margin, ph - margin + 5, f'{company} \u2014 {header_subtitle}')
         c.setFont(font, 6)
         c.drawString(margin, ph - margin - 4, f'{begin_s} to {end_s}')
         c.drawRightString(right_edge, ph - margin + 5, f'Page {page_num}')
@@ -428,13 +485,14 @@ def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
         c.line(margin, y, right_edge, y)
         y -= line_h
 
-    def check_page(need=2):
+    def check_page(need=2, repeat_cols=True):
         nonlocal y, page_num
         if y < margin + need * line_h:
             c.showPage()
             page_num += 1
             header()
-            col_header()
+            if repeat_cols:
+                col_header()
 
     def draw_row(date_s, ref_s, desc_s, debit, credit, balance, cross='', bold=False):
         nonlocal y
@@ -454,16 +512,17 @@ def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
             c.drawString(col_cross, y, cross[:12])
         y -= line_h
 
-    header()
-
-    for idx, (aid, aname, adesc) in enumerate(accounts):
-        is_bs = aid in bs_ids
-        opening, rows, closing = _build_account_detail(aid, aname, adesc, begin, end, is_bs, dr_cr_filter)
-
+    def draw_account(aid, aname, adesc, prebuilt=None):
+        nonlocal y
+        if prebuilt is not None:
+            opening, rows, closing = prebuilt
+        else:
+            is_bs = aid in bs_ids
+            opening, rows, closing = _build_account_detail(aid, aname, adesc, begin, end, is_bs, dr_cr_filter)
         if not rows and opening == 0:
-            continue
+            return None
 
-        check_page(5)
+        check_page(5, repeat_cols=False)
 
         c.setFont(font_b, 8)
         c.drawString(margin, y, f'{aname}  {adesc}')
@@ -489,6 +548,209 @@ def gl_pdf(company, accounts, bs_ids, begin, end, dr_cr_filter='all'):
         c.line(col_balance, y + line_h - 2, col_balance + 68, y + line_h - 2)
         c.line(col_balance, y + line_h - 5, col_balance + 68, y + line_h - 5)
         y -= line_h * 0.5
+        return (opening, total_dr, total_cr, closing)
+
+    # Pre-compute subledger leaf details once so both the in-place BS control
+    # summary and the trailing Subledger GL Schedule share exact figures.
+    sub_cache = {}  # control_id -> list of (la, opening, rows, closing)
+    def _get_sub_details(ctrl):
+        cid = ctrl['control_id']
+        if cid not in sub_cache:
+            active = []
+            for la in ctrl['leaf_accounts']:
+                is_bs = la['id'] in bs_ids
+                op, rws, cl = _build_account_detail(
+                    la['id'], la['name'], la['description'], begin, end, is_bs, dr_cr_filter)
+                if rws or op != 0:
+                    active.append((la, op, rws, cl))
+            sub_cache[cid] = active
+        return sub_cache[cid]
+
+    header()
+
+    for entry in accounts:
+        if len(entry) == 2 and entry[0] == '__control__':
+            ctrl = entry[1]
+            active = _get_sub_details(ctrl)
+            if not active:
+                continue
+            tot_op = sum(op for _, op, _, _ in active)
+            tot_dr = sum(r['debit'] for _, _, rws, _ in active for r in rws)
+            tot_cr = sum(r['credit'] for _, _, rws, _ in active for r in rws)
+            tot_cl = sum(cl for _, _, _, cl in active)
+
+            check_page(6, repeat_cols=False)
+            c.setFont(font_b, 8)
+            c.drawString(margin, y, f"{ctrl['control_name']}  {ctrl['control_desc']}  [Subledger Control \u2014 Schedule {ctrl['schedule_label']}]")
+            y -= line_h
+            col_header()
+            draw_row(begin_s, '', 'Opening Balance (Subledger Control)', 0, 0, tot_op, bold=True)
+            draw_row(end_s, '',
+                     f"See Subledger Schedule {ctrl['schedule_label']} attached ({len(active)} active account{'s' if len(active) != 1 else ''})",
+                     tot_dr, tot_cr, tot_cl, ctrl['schedule_label'], bold=True)
+            c.setLineWidth(0.4)
+            c.line(col_balance, y + line_h - 2, col_balance + 68, y + line_h - 2)
+            c.line(col_balance, y + line_h - 5, col_balance + 68, y + line_h - 5)
+            y -= line_h * 0.5
+        else:
+            aid, aname, adesc = entry
+            draw_account(aid, aname, adesc)
+
+    # Trailing Subledger GL Schedules — one dedicated section per active control
+    for ctrl in (subledgers or []):
+        active = _get_sub_details(ctrl)
+        if not active:
+            continue
+        header_subtitle = f"Subledger GL Schedule: {ctrl['schedule_label']} (Control: {ctrl['control_name']})"
+        c.showPage()
+        page_num += 1
+        header()
+        c.setFont(font_b, 9)
+        c.drawString(margin, y, f"SUBLEDGER SCHEDULE: {ctrl['schedule_label']} \u2014 {ctrl['schedule_desc'] or ctrl['control_desc']}")
+        y -= line_h * 1.1
+        c.setFont(font, fs)
+        c.drawString(margin, y, f"Control Account on {ctrl['statement']}: {ctrl['control_name']} ({ctrl['control_desc']})  \u00b7  {len(active)} active account(s)")
+        y -= line_h * 1.4
+
+        sched_op = 0
+        sched_dr = 0
+        sched_cr = 0
+        sched_cl = 0
+        for la, op, rws, cl in active:
+            res = draw_account(la['id'], la['name'], la['description'], prebuilt=(op, rws, cl))
+            if res:
+                sched_op += res[0]
+                sched_dr += res[1]
+                sched_cr += res[2]
+                sched_cl += res[3]
+
+        check_page(4, repeat_cols=False)
+        c.setLineWidth(0.5)
+        c.line(margin, y, right_edge, y)
+        y -= line_h
+        c.setFont(font_b, fs)
+        c.drawString(margin, y, f"Schedule {ctrl['schedule_label']} Control Proof (ties to {ctrl['control_name']} on {ctrl['statement']}):")
+        c.drawRightString(col_debit + 58, y, _fmt_money(sched_dr) if sched_dr else '')
+        c.drawRightString(col_credit + 58, y, _fmt_money(-sched_cr) if sched_cr else '')
+        c.drawRightString(col_balance + 58, y, _fmt_money(sched_cl))
+        y -= line_h
+
+    c.save()
+    buf.seek(0)
+    return buf.read()
+
+
+def tb_pdf(company, as_of=None, detailed=False):
+    """v204: Generate Trial Balance as monospaced PDF.
+    Default (detailed=False): Statement-ordered Control Trial Balance + trailing
+    Subledger Summary Schedules (each footing to its BS/IS control line).
+    detailed=True: Flat alphabetical posting trial balance."""
+    from reportlab.lib.pagesizes import letter
+    from reportlab.pdfgen import canvas
+
+    font, font_b = _setup_fonts()
+    buf = io.BytesIO()
+    c = canvas.Canvas(buf, pagesize=letter)
+    pw, ph = letter
+    margin = 42
+    right_edge = pw - margin
+    fs = 7.5
+    line_h = 10.5
+    page_num = 1
+    y = ph - margin
+
+    col_num = margin
+    col_acct = margin + 44
+    col_desc = margin + 135
+    col_ref = margin + 335
+    col_dr = right_edge - 82
+    col_cr = right_edge
+
+    subtitle = 'Trial Balance (Detailed)' if detailed else 'Trial Balance'
+    as_of_s = f'As of {_short_date(as_of)}' if as_of else 'All Dates'
+
+    def header(title=None):
+        nonlocal y
+        c.setFont(font_b, 9)
+        c.drawString(margin, ph - margin + 4, f'{company} \u2014 {title or subtitle}')
+        c.setFont(font, 7)
+        c.drawString(margin, ph - margin - 6, as_of_s)
+        c.drawRightString(right_edge, ph - margin + 4, f'Page {page_num}')
+        y = ph - margin - 18
+
+    def col_hdr(ref_lbl='Report'):
+        nonlocal y
+        c.setFont(font_b, fs)
+        c.drawString(col_num, y, '#')
+        c.drawString(col_acct, y, 'Account')
+        c.drawString(col_desc, y, 'Description')
+        c.drawString(col_ref, y, ref_lbl)
+        c.drawRightString(col_dr, y, 'Debit')
+        c.drawRightString(col_cr, y, 'Credit')
+        y -= 3
+        c.setLineWidth(0.5)
+        c.line(margin, y, right_edge, y)
+        y -= line_h
+
+    def check_page(need=2, title=None, ref_lbl='Report'):
+        nonlocal y, page_num
+        if y < margin + need * line_h:
+            c.showPage()
+            page_num += 1
+            header(title)
+            col_hdr(ref_lbl)
+
+    def draw_tb_rows(rows, total_dr, total_cr, title=None, ref_lbl='Report', footer_label='TOTALS'):
+        nonlocal y
+        for r in rows:
+            check_page(2, title=title, ref_lbl=ref_lbl)
+            bold = bool(r.get('is_control'))
+            c.setFont(font_b if bold else font, fs)
+            c.drawString(col_num, y, (r.get('account_number') or '')[:8])
+            c.drawString(col_acct, y, (r['name'] or '')[:16])
+            c.drawString(col_desc, y, (r.get('description') or '')[:36])
+            ref_txt = (f"See Sched. {r['schedule_label']}" if r.get('is_control') else (r.get('report_name') or ''))
+            c.drawString(col_ref, y, ref_txt[:18])
+            if r['debit']:
+                c.drawRightString(col_dr, y, _fmt_money(r['debit']))
+            if r['credit']:
+                c.drawRightString(col_cr, y, _fmt_money(r['credit']))
+            y -= line_h
+        check_page(3, title=title, ref_lbl=ref_lbl)
+        c.setLineWidth(0.4)
+        c.line(col_dr - 70, y + line_h - 3, col_cr, y + line_h - 3)
+        c.setFont(font_b, fs)
+        c.drawString(col_acct, y, footer_label)
+        c.drawRightString(col_dr, y, _fmt_money(total_dr))
+        c.drawRightString(col_cr, y, _fmt_money(total_cr))
+        y -= 3
+        c.setLineWidth(0.5)
+        c.line(col_dr - 70, y, col_cr, y)
+        c.line(col_dr - 70, y - 2, col_cr, y - 2)
+        y -= line_h * 1.2
+
+    header()
+    col_hdr()
+    if detailed:
+        rows, total_dr, total_cr = models.get_trial_balance(as_of or None)
+        draw_tb_rows(rows, total_dr, total_cr)
+    else:
+        tb = models.get_control_trial_balance(as_of or None)
+        draw_tb_rows(tb['rows'], tb['total_dr'], tb['total_cr'])
+        for sub in tb['subledgers']:
+            sched_title = f"Subledger Schedule: {sub['schedule_label']} (Control: {sub['control_name']})"
+            c.showPage()
+            page_num += 1
+            header(sched_title)
+            c.setFont(font_b, 8)
+            c.drawString(margin, y, f"Schedule {sub['schedule_label']} \u2014 {sub['schedule_desc'] or sub['control_desc']}  (ties to {sub['control_name']} on {sub['statement']})")
+            y -= line_h * 1.2
+            col_hdr('Subledger')
+            draw_tb_rows(
+                sub['rows'], sub['total_dr'], sub['total_cr'],
+                title=sched_title, ref_lbl='Subledger',
+                footer_label=f"Schedule {sub['schedule_label']} Net: {_fmt_money(sub['net_raw_cents'])}",
+            )
 
     c.save()
     buf.seek(0)

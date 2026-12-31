@@ -946,10 +946,20 @@ browser-only on purpose; when a job needs one, say so EARLY and hand back:
   Headings, rules and totals: reportlines / addline / delline / editline / deltotal;
   one link: unlinktotal; a whole report: delreport.)
 - Options: library folder, operator name, GST code for F8/F9, Stripe procedure.
-- F8/F9 GST split of an EXISTING entry on the same account (recode with a tax
-  code splits while moving it to another account).
 - Clone a client file; Tools → Import data / structure (Grid JSON files);
   the CaseWare AJE screen (CLI importaje / MCP import_aje do native IIF/Venice import).
+  (Closed in v201: same-account GST split works via `recode <id> <A> <A> <tax>`,
+  per-line `"tax"` on `postbatch`, optional 5th `TaxCode` column on `importgl`,
+  purchase-rule refunds reverse `paid_account`/ITC instead of `GST.OUT`, and
+  sparse `total_to_2..6` slots auto-pack on open and on every write.)
+- Read-only CLI opens (v202): pass `--ro` (e.g. `cli.py --ro books.db report BS --json`)
+  to inspect a book with SQLite `mode=ro` — zero writes, zero lock contention (works
+  even while the browser holds the books open), still checks integrity and BOOK_FORMAT.
+  Normal `init_db` reopens on a clean book now also write ZERO rows (`chain_gen` unchanged).
+- Structured `--json` now returns full typed JSON on `report`, `account`, `find`, `post`,
+  `edit`, `delete`, `recode`, `reclass`, `validate`, `trace`, `fye`, `ceiling`, `company`,
+  `learnrules`, `unimport`, `backup`, `exportwriteup`, and `taxcode` in addition to the
+  existing `--json` doors.
 - Multi-select delete (CLI: delete one id at a time; unimport removes a batch).
 
 ## One GST rate
@@ -1052,3 +1062,21 @@ browser-only on purpose; when a job needs one, say so EARLY and hand back:
   2. Optionally create a Stripe/PayPal payment link externally and pass `pay_url`.
   3. Hand the returned `email_draft` + `pdf_path` to the user's Gmail/Outlook MCP (or attach `pdf_path` manually).
 - `create_invoice`, `generate_invoice`/`invoice`, and `export_writeup`/`exportwriteup` all enforce `GRIDTRX_WORKSPACE` on CLI and MCP (refusing before posting on `create_invoice`).
+
+## Agent Engine Doors (v202–v204)
+- **Zero-write clean reopens (v202):** Opening an already-clean book fires 0 SQL write statements (`chain_gen` and `balance_gen` stay untouched).
+- **Zero-sidecar read-only mode (`--ro` / `--read-only`, v202–v203):**
+    python cli.py books.db --ro --json tb
+  Takes NO `.lock` file, runs NO migrations, writes ZERO bytes, and uses SQLite `immutable=1` whenever no `-wal`/`.lock` sits beside the file so zero `-wal`/`-shm` sidecars are created on idle/evidence files. When a live writer holds the book, falls back to `mode=ro` to read live WAL frames accurately. Writes are refused cleanly with exit 1.
+- **Fail-fast batch / script mode (`--batch`, `--script <file>`, v203):**
+    python cli.py books.db --batch --json < commands.txt
+    python cli.py books.db --script plan.txt --json
+  Opens the book ONCE, runs commands line-by-line (skipping blanks and `#` comments), and stops on the FIRST refusal with exit code 1. Works with `--ro` too.
+- **Sandboxed rehearsal (`--rehearse`, v203):**
+    python cli.py books.db --rehearse --json post 2025-06-15 "Test" 50.00 EX.OFFICE BANK.CHQ
+    python cli.py books.db --rehearse --batch --json < plan.txt
+  Snapshots the live book (including live WAL frames via SQLite `backup()`) into a throwaway temp directory, runs the command(s) there, reports the exact before/after trial-balance diff (`moved_accounts`, `accounts_added`, `accounts_removed`, `txn_delta`, `tb_balanced_after`, `validate_errors`), and deletes the temp copy. Live books are never touched. Strip `--rehearse` to execute identically live.
+- **100% structured `--json` (v202–v203):** Every operational CLI command returns native structured JSON with `--json` (including `exporttb --json` with file `sha256` witness hash).
+- **Control Trial Balance & Subledger-Complete GL (v204):**
+  - `tb [as-of] [--detail] [--json]`, `exporttb [file.csv|file.pdf] [as-of] [--detail] [--json]`, MCP `trial_balance(..., detailed=False)`, and Web `/trial-balance` default to the **Control TB** in statement order (`BS` → `RE.OB` → `IS`): off-statement subledgers (`AR`, `AP.SUB`, `WIP`, etc.) collapse into their single `BS`/`IS` control line (`AR.DET`, `AP.DET`) with matching **Subledger Summary Schedules** attached behind the TB footing to the control line. Pass `--detail` (or `detailed=True` / `?view=detail`) for the flat posting list.
+  - General Ledger exports (`/reports/gl` PDF & CSV, MCP `export_gl_pdf`) walk `BS` → `TRX` → `IS`, print an in-place **Subledger Control Summary** at the BS/IS control position, and automatically append the full **Subledger GL Detail Schedules** (with BS opening-balance carry-forward fixed for subledger accounts).

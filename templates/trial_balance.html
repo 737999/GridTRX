@@ -13,15 +13,21 @@
 
 <div class="toolbar">
   <form method="get" style="display:flex; gap:6px; align-items:center;">
+    <input type="hidden" name="view" value="{{ view }}">
     <label style="font-size:12px; margin:0;">As of date:</label>
     <input type="text" name="as_of" value="{{ as_of }}" placeholder="yyyy-mm-dd" style="width:120px; padding:4px 6px; font-size:12px; font-family:var(--mono)">
     <button type="submit" class="btn btn-sm">Update</button>
     {% if as_of %}
-    <a href="{{ url_for('trial_balance') }}" class="btn btn-sm">Clear</a>
+    <a href="{{ url_for('trial_balance', view=view) }}" class="btn btn-sm">Clear</a>
     {% endif %}
   </form>
+  <span style="display:inline-flex; gap:4px; margin-left:10px;">
+    <a href="{{ url_for('trial_balance', as_of=as_of or None, view='summary') }}" class="btn btn-sm{% if view == 'summary' %} btn-primary{% endif %}">Control TB</a>
+    <a href="{{ url_for('trial_balance', as_of=as_of or None, view='detail') }}" class="btn btn-sm{% if view == 'detail' %} btn-primary{% endif %}">All Accounts</a>
+  </span>
   <span class="spacer"></span>
-  <a href="{{ url_for('export_trial_balance') }}" class="btn btn-sm">Export CSV</a>
+  <a href="{{ url_for('export_trial_balance', as_of=as_of or None, view=view, fmt='pdf') }}" class="btn btn-sm" target="_blank">PDF</a>
+  <a href="{{ url_for('export_trial_balance', as_of=as_of or None, view=view) }}" class="btn btn-sm">Export CSV</a>
   <button class="btn btn-sm" onclick="window.print()">Print</button>
 </div>
 
@@ -31,7 +37,7 @@
       <th style="width:60px">#</th>
       <th>Account</th>
       <th>Description</th>
-      <th style="width:80px">Report</th>
+      <th style="width:130px">Report / Schedule</th>
       <th class="num" style="width:120px">Debit</th>
       <th class="num" style="width:120px">Credit</th>
     </tr>
@@ -39,15 +45,19 @@
   <tbody>
     {% for acct in accounts %}
     {% set has_balance = acct.debit or acct.credit %}
-    {% set on_bs_is = acct.id in mapped_ids %}
+    {% set is_ctrl = acct.is_control|default(false) %}
+    {% set on_bs_is = is_ctrl or (acct.id in mapped_ids) %}
     {% set unmapped_warning = has_balance and not on_bs_is %}
-    <tr class="clickable{% if not acct.report_name %} orphan-row{% endif %}{% if unmapped_warning %} unmapped-row{% endif %}" data-href="{{ url_for('account_ledger', account_id=acct.id) }}"
+    {% set row_href = url_for('report_view', report_id=acct.subledger_report_id) if (is_ctrl and acct.subledger_report_id) else url_for('account_ledger', account_id=acct.id) %}
+    <tr class="clickable{% if is_ctrl %} control-row{% endif %}{% if not acct.report_name %} orphan-row{% endif %}{% if unmapped_warning %} unmapped-row{% endif %}" data-href="{{ row_href }}"
         onclick="window.location=this.dataset.href">
       <td style="color:var(--text-muted); font-family:var(--mono); font-size:12px">{{ acct.account_number }}</td>
       <td><strong>{{ acct.name }}</strong></td>
       <td style="color:var(--text-muted)">{{ acct.description }}</td>
       <td style="font-size:12px">
-        {% if acct.report_name %}
+        {% if is_ctrl %}
+          <span class="subledger-tag" title="Control total — see Subledger Schedule {{ acct.schedule_label }} below">Sched. {{ acct.schedule_label }} ({{ acct.leaf_count }})</span>
+        {% elif acct.report_name %}
           <span style="color:var(--text-muted)">{{ acct.report_name }}</span>
         {% else %}
           <button class="btn-place" onclick="event.stopPropagation(); openPlace({{ acct.id|string|tojson|forceescape }}, {{ acct.name|tojson|forceescape }}, {{ acct.normal_balance|tojson|forceescape }})" title="This account is not on any report — click to place it">
@@ -86,6 +96,51 @@
   </tfoot>
 </table>
 
+{% if subledgers %}
+{% for sub in subledgers %}
+<div style="margin-top:28px;">
+  <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:6px;">
+    <h2 style="font-size:15px; margin:0;">
+      Subledger Schedule: {{ sub.schedule_label }}
+      <span style="font-weight:normal; color:var(--text-muted); font-size:13px;">— {{ sub.schedule_desc or sub.control_desc }} (Control: {{ sub.control_name }} on {{ sub.statement }})</span>
+    </h2>
+    {% if sub.subledger_report_id %}
+    <a href="{{ url_for('report_view', report_id=sub.subledger_report_id) }}" class="btn btn-sm">Open {{ sub.schedule_label }} Report</a>
+    {% endif %}
+  </div>
+  <table>
+    <thead>
+      <tr>
+        <th style="width:60px">#</th>
+        <th>Account</th>
+        <th>Description</th>
+        <th class="num" style="width:120px">Debit</th>
+        <th class="num" style="width:120px">Credit</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for la in sub.rows %}
+      <tr class="clickable" data-href="{{ url_for('account_ledger', account_id=la.id) }}" onclick="window.location=this.dataset.href">
+        <td style="color:var(--text-muted); font-family:var(--mono); font-size:12px">{{ la.account_number }}</td>
+        <td><strong>{{ la.name }}</strong></td>
+        <td style="color:var(--text-muted)">{{ la.description }}</td>
+        <td class="num">{% if la.debit %}{{ la.debit|money }}{% endif %}</td>
+        <td class="num">{% if la.credit %}{{ la.credit|money }}{% endif %}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+    <tfoot>
+      <tr>
+        <td colspan="3"><strong>Schedule {{ sub.schedule_label }} Net (ties to {{ sub.control_name }})</strong></td>
+        <td class="num">{% if sub.control_debit %}{{ sub.control_debit|money }}{% endif %}</td>
+        <td class="num">{% if sub.control_credit %}{{ sub.control_credit|money }}{% endif %}</td>
+      </tr>
+    </tfoot>
+  </table>
+</div>
+{% endfor %}
+{% endif %}
+
 <!-- Placement Dialog -->
 <div id="place-overlay" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.4); z-index:1000; display:none; align-items:center; justify-content:center;"
      onclick="if(event.target===this) closePlace()">
@@ -122,6 +177,13 @@
 </div>
 
 <style>
+  .control-row { background: rgba(40, 100, 180, 0.04); }
+  .control-row:hover { background: rgba(40, 100, 180, 0.09); }
+  .subledger-tag {
+    display:inline-block; padding:1px 6px; border-radius:3px; font-size:11px;
+    font-family:var(--mono); background: rgba(40, 100, 180, 0.12); color: var(--accent);
+    white-space:nowrap;
+  }
   .orphan-row { background: rgba(196, 90, 60, 0.04); }
   .orphan-row:hover { background: rgba(196, 90, 60, 0.08); }
   .unmapped-row { background: rgba(220, 40, 40, 0.08); }

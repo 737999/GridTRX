@@ -17,6 +17,7 @@ import json
 import re
 import contextlib
 import shlex
+import tempfile
 import textwrap
 from datetime import datetime, timedelta
 
@@ -208,6 +209,13 @@ class GridCLI(cmd.Cmd):
         try:
             with contextlib.redirect_stdout(buf):
                 r = super().onecmd(line)
+        except Exception as e:
+            if 'readonly' in str(e).lower():
+                _REFUSED = True
+                buf.write(f"Read-only mode (--ro): cannot write to these books ({e}).\n")
+                r = None
+            else:
+                raise
         finally:
             self._json = False
             refused = _REFUSED
@@ -227,14 +235,27 @@ class GridCLI(cmd.Cmd):
         print(json.dumps(data, indent=1, default=str))
         return True
 
-    def set_books(self, path, force=False):
-        """Open a books.db file. force=True takes a stale lock (open --force)."""
-        if not _check_workspace(path):
+    def set_books(self, path, force=False, read_only=False, _trusted_temp=False):
+        """Open a books.db file. force=True takes a stale lock (open --force).
+        read_only=True opens SQLite mode=ro with zero writes and no lock file."""
+        if not _trusted_temp and not _check_workspace(path):
             return False
         if not os.path.exists(path):
             print(f"  File not found: {path}")
             _refused()
             return False
+        if read_only:
+            try:
+                models.open_readonly(path)
+            except ValueError as e:
+                print(f"  !! {e}")
+                _refused()
+                return False
+            self.db_path = path
+            company = models.get_meta('company_name', 'My Books')
+            self.prompt = f'Grid/{company} [RO]> '
+            print(f"  Opened (read-only): {company} ({path})")
+            return True
         try:
             # gated open: integrity check → daily snapshot → migrate
             models.init_db(path, force_lock=force)
@@ -624,11 +645,13 @@ class GridCLI(cmd.Cmd):
         Usage: postbatch [--file entries.json] [--dry-run] [--json]
         Reads the entries from --file, or from stdin when no file is given:
             [{"date": "2025-03-01", "reference": "R1", "description": "Rent",
-              "lines": [{"account": "EX.RENT", "cents": 150000},
+              "lines": [{"account": "EX.RENT", "cents": 150000, "tax": "G5"},
                         {"account": "BANK.CHQ", "cents": -150000}]}, ...]
-        cents are whole cents, + debit / - credit. Every entry must balance and
-        pass the same rules as `post`. One bad entry refuses them all, naming it;
-        nothing is posted. The batch can be removed whole with `unimport <batch>`.
+        cents are whole cents, + debit / - credit. Optional "tax" on any line
+        splits its gross cents via models.tax_split (to paid_account on purchase
+        accounts, collected_account on revenue accounts). Every entry must balance
+        and pass the same rules as `post`. One bad entry refuses them all, naming
+        it; nothing is posted. The batch can be removed whole with `unimport <batch>`.
         Exit 0 posted (or the dry run passed), 1 refused, nothing changed."""
         if not self._require_books():
             return
@@ -704,8 +727,11 @@ class GridCLI(cmd.Cmd):
             return
         try:
             path = models.backup_books(force=True)
-            print(f"  Backed up: {path}")
             snaps = models.list_backups()
+            if self._json:
+                return self._out({'ok': True, 'path': path, 'snapshots': len(snaps),
+                                  'keep': models.BACKUP_KEEP})
+            print(f"  Backed up: {path}")
             print(f"  {len(snaps)} snapshot(s) on file (newest {models.BACKUP_KEEP} kept)")
         except Exception as e:
             print(f"  !! Backup failed: {e}")
@@ -728,9 +754,15 @@ class GridCLI(cmd.Cmd):
         if not path:
             print("  No books open. Usage: cli.py <books.db> restore [<snapshot>]")
             return _refused()
-        _restore(path, _split_args(arg))
+        res = _restore(path, _split_args(arg), as_json=self._json)
         if not models.get_db_path():      # the restore closed them:
-            self.set_books(path)          # carry on in the restored books
+            if self._json:
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.set_books(path)
+            else:
+                self.set_books(path)          # carry on in the restored books
+        if self._json and res is not None:
+            return self._out(res)
 
     def do_openings(self, arg):
         """Opening balances (conversion). Usage:
@@ -924,6 +956,22 @@ class GridCLI(cmd.Cmd):
         if not _check_workspace(lib_path):
             return
 
+        if self._json:
+            items = []
+            for entry in sorted(os.listdir(lib_path)):
+                client_dir = os.path.join(lib_path, entry)
+                if os.path.isdir(client_dir):
+                    db_p = os.path.join(client_dir, 'books.db')
+                    has_db = os.path.exists(db_p)
+                    items.append({
+                        'client': entry,
+                        'path': db_p if has_db else '',
+                        'has_books': has_db,
+                        'size_bytes': os.path.getsize(db_p) if has_db else 0,
+                        'modified': datetime.fromtimestamp(os.path.getmtime(db_p)).strftime('%Y-%m-%d') if has_db else '',
+                    })
+            return self._out({'library': lib_path, 'clients': items})
+
         print(f"  Library: {lib_path}\n")
         rows = []
         for entry in sorted(os.listdir(lib_path)):
@@ -1021,6 +1069,12 @@ class GridCLI(cmd.Cmd):
             return _refused()
 
         ceiling = models.fiscal_ceiling()
+        if self._json:
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.set_books(db_path)
+            return self._out({'ok': True, 'company': company_name, 'folder': folder,
+                              'db_path': db_path, 'fiscal_year_end': fiscal_ye,
+                              'business_type': business_type, 'ceiling': ceiling or ''})
         print(f"  ✓ Created new books: {company_name}")
         print(f"    Folder:     {folder}")
         print(f"    Database:   {db_path}")
@@ -1078,6 +1132,17 @@ class GridCLI(cmd.Cmd):
         if not acct:
             return
         raw = models.get_account_balance(acct['id'])
+        rpt = models.find_report_for_account(acct['id'])
+        if self._json:
+            return self._out({
+                'id': acct['id'], 'account': acct['name'], 'description': acct['description'] or '',
+                'type': acct['account_type'], 'normal_balance': acct['normal_balance'],
+                'account_number': acct['account_number'] or '',
+                'gifi_code': acct['gifi_code'] or '',
+                'gifi_code_else': acct['gifi_code_else'] or '',
+                'leadsheet': acct['leadsheet'] or '',
+                'cents': raw, 'report': rpt['name'] if rpt else '',
+            })
 
         print(f"  Name:        {acct['name']}")
         print(f"  Description: {acct['description']}")
@@ -1087,7 +1152,6 @@ class GridCLI(cmd.Cmd):
         print(f"  Raw balance: {fmt(raw)}  (+Dr / -Cr)")
 
         # Show which report it's on
-        rpt = models.find_report_for_account(acct['id'])
         if rpt:
             print(f"  Report:      {rpt['name']}")
         else:
@@ -1104,6 +1168,12 @@ class GridCLI(cmd.Cmd):
             print("  Example: find bank")
             return _refused()
         results = models.search_accounts(arg.strip())
+        if self._json:
+            return self._out({'query': arg.strip(), 'count': len(results),
+                              'accounts': [{'id': a['id'], 'name': a['name'],
+                                            'normal_balance': a['normal_balance'],
+                                            'type': a['account_type'],
+                                            'description': a['description'] or ''} for a in results]})
         if not results:
             print(f"  No accounts matching '{arg.strip()}'.")
             print("  Try a shorter or different search term, or use 'accounts' to list all.")
@@ -1205,6 +1275,10 @@ class GridCLI(cmd.Cmd):
             print(f"  !! {e}")
             print(f"     '{name}' was not created.")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, 'account': name, 'description': description,
+                              'normal_balance': normal_balance, 'report': r['report'],
+                              'total_to': r['total_to'], 'gifi_code': r['gifi_code']})
         print(f"  ✓ Account added: {name}")
         print(f"    Description:    {description}")
         print(f"    Normal balance: {'Debit' if normal_balance == 'D' else 'Credit'}")
@@ -1490,6 +1564,8 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  !! {e}")
                 return _refused()
+            if self._json:
+                return self._out({'ok': True, 'action': 'link', **r})
             print(f"  ✓ {r['account']} linked to {r['their_account']} in {r['company']}")
             print(f"    Book: {r['book']}  ({r['path']})")
             return
@@ -1502,6 +1578,8 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  !! {e}")
                 return _refused()
+            if self._json:
+                return self._out({'ok': True, 'action': 'unlink', 'account': parts[1].upper()})
             print(f"  ✓ {parts[1].upper()} unlinked.")
             return
         acct_name = parts[0] if parts else None
@@ -1524,6 +1602,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, 'accounts': res})
         if not res:
             print("  No account is linked to a related company. "
                   "(interco link <account> <book> <their account>)")
@@ -1586,6 +1666,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ {r['account']} placed on {r['report']}, rolls into {r['total_to']}")
         print(f"    GIFI: {_gifi_label(r['gifi_code'])}")
         _print_layout_check(r)
@@ -1620,6 +1702,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         w, n = r['was'], r['now']
         print(f"  ✓ {r['account']} moved on {r['report']}")
         print(f"    was: after {w['after'] or '(top)'}, rolls into {w['total_to'] or '(nothing)'}")
@@ -1679,6 +1763,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ {r['kind']} added to {r['report']}, line {r['item_id']}")
         _print_layout_check(r)
 
@@ -1704,6 +1790,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ {r['kind']} removed from {r['report']}" + (f": {r['text']}" if r['text'] else ''))
         _print_layout_check(r)
 
@@ -1730,6 +1818,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ line text on {r['report']}: '{r['was']}' -> '{r['now']}'")
         if r['now'] and r['account_text']:
             print(f"    Note: PDF statements print the account's own description, "
@@ -1770,6 +1860,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ {r['total']} removed from {r['report']} (it rolled into {r['rolled_into'] or 'nothing'})")
         if r['moved']:
             print(f"    now rolling into {r['into']}: {', '.join(r['moved'])}")
@@ -1804,6 +1896,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         print(f"  ✓ {r['account']} on {r['report']} (line {r['line_id']}) no longer rolls into {r['unlinked']}")
         print(f"    rolls into: {', '.join(r['now'])}   (was {', '.join(r['was'])})")
         _print_layout_check(r)
@@ -1896,6 +1990,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, **r})
         for ln in r['lines']:
             print(f"  ✓ removed from {ln['report']}: {ln['description'] or r['description'] or r['account']}"
                   f" (rolled into {ln['total_to'] or 'nothing'})")
@@ -1925,6 +2021,8 @@ class GridCLI(cmd.Cmd):
             return
         try:
             result = models.setup_detailed_ar()
+            if self._json:
+                return self._out({'ok': True, 'message': str(result)})
             print(f"  {result}")
         except ValueError as e:
             print(f"  Error: {e}")
@@ -1952,6 +2050,8 @@ class GridCLI(cmd.Cmd):
             return
         try:
             result = models.setup_detailed_ap()
+            if self._json:
+                return self._out({'ok': True, 'message': str(result)})
             print(f"  {result}")
         except ValueError as e:
             print(f"  Error: {e}")
@@ -2008,6 +2108,10 @@ class GridCLI(cmd.Cmd):
 
         try:
             models.update_account(acct['id'], description=new_desc, account_number=new_num)
+            if self._json:
+                return self._out({'ok': True, 'account': acct['name'],
+                                  'description': new_desc if new_desc is not None else acct['description'],
+                                  'account_number': new_num if new_num is not None else (acct['account_number'] or '')})
             print(f"  ✓ Account updated: {acct['name']}")
             if new_desc is not None:
                 print(f"    Description: {new_desc}")
@@ -2205,6 +2309,11 @@ class GridCLI(cmd.Cmd):
         try:
             txn_id = models.add_simple_transaction(date_str, '', desc, dr_acct['id'], cr_acct['id'], cents)
             txn, lines = models.get_transaction(txn_id)
+            if self._json:
+                return self._out({'ok': True, 'txn_id': txn_id, 'date': date_str,
+                                  'reference': txn['reference'] or '', 'description': desc,
+                                  'debit_account': dr_acct['name'], 'credit_account': cr_acct['name'],
+                                  'cents': cents})
             print(f"  ✓ Posted: #{txn_id} {date_str} | {desc} | {fmt(cents)}")
             print(f"    Dr {dr_acct['name']}  {fmt(cents)}")
             print(f"    Cr {cr_acct['name']}  ({fmt(cents)})")
@@ -2328,6 +2437,9 @@ class GridCLI(cmd.Cmd):
         try:
             txn_id = models.add_transaction(date_str, '', desc, lines)
             txn, _ = models.get_transaction(txn_id)
+            if self._json:
+                return self._out({'ok': True, 'txn_id': txn_id, 'reference': txn['reference'],
+                                  'date': date_str, 'description': desc, 'lines': len(lines)})
             print(f"\n  ✓ Posted: #{txn_id} | Ref: {txn['reference']} | {len(lines)} lines")
         except ValueError as e:
             msg = str(e)
@@ -2354,6 +2466,15 @@ class GridCLI(cmd.Cmd):
             print(f"  Transaction #{arg.strip()} not found.")
             print("  Use 'search <query>' to find transactions.")
             return _refused()
+        if self._json:
+            return self._out({
+                'txn_id': txn['id'], 'date': txn['date'], 'reference': txn['reference'] or '',
+                'description': txn['description'] or '',
+                'lines': [{'line_id': l['id'], 'account': l['account_name'],
+                           'cents': l['amount'], 'description': l['description'] or '',
+                           'reconciled': l['reconciled'] or 0,
+                           'doc_on_file': l['doc_on_file'] or 0} for l in lines],
+            })
 
         print(f"\n  Transaction #{txn['id']}")
         print(f"  Date:   {txn['date']}")
@@ -2401,6 +2522,9 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, 'deleted_txn_id': txn_id, 'date': txn['date'],
+                              'description': txn['description'] or '', 'lines': len(lines)})
         print(f"  ✓ Deleted #{txn_id}: {txn['date']} | {txn['description']} | {len(lines)} lines")
 
     def do_recode(self, arg):
@@ -2414,6 +2538,7 @@ class GridCLI(cmd.Cmd):
         Example:
           recode 412 REV.BOARD REV.BALES
           recode 388 EX.SUSP EX.OFFICE G5
+          recode 415 REV.SVC REV.SVC G5     (split GST in place on the same account)
         """
         if not self._require_books():
             return
@@ -2428,6 +2553,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out(dict(r, ok=True))
         print(f"  ✓ #{r['txn_id']} ({r['date']}): {r['from']} → {r['to']}  "
               f"${abs(r['amount_cents'])/100:,.2f}")
         if r['tax_code']:
@@ -2451,6 +2578,8 @@ class GridCLI(cmd.Cmd):
         tax_code = parts[2] if len(parts) > 2 else ''
         try:
             r = models.reclassify_suspense(txn_id, target, tax_code)
+            if self._json:
+                return self._out(dict(r, ok=True, txn_id=txn_id))
             print(f"  ✓ Reclassified #{txn_id}: EX.SUSP → {r['new_account']}  ${r['amount_display']}")
             if r['tax_applied']:
                 print(f"    Tax: {r['tax_applied']}  ${r['tax_amount_cents']/100:,.2f}  Net: ${r['net_amount_cents']/100:,.2f}")
@@ -2558,7 +2687,8 @@ class GridCLI(cmd.Cmd):
                         [--as-of <date>] [--dry-run] [--json]
         Example: importgl fy2024_bank_cdn.csv BANK.CDN --no-expect
 
-        CSV: Date, Description, Amount, CrossAccount. Positive = debit to <account>.
+        CSV: Date, Description, Amount, CrossAccount[, TaxCode]. Positive = debit
+        to <account>. Optional 5th column TaxCode splits gross via models.tax_split.
         Every cross-account must already exist. For converting from another
         system (QuickBooks GL, Sage, etc.) where each row's other side is known.
         --expect is optional here (a GL often has no statement behind it).
@@ -2707,6 +2837,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, 'batch': parts[0], 'deleted': n})
         print(f"  ✓ Removed batch {parts[0]}: {n} transaction(s).")
 
     def do_importaje(self, arg):
@@ -2829,11 +2961,16 @@ class GridCLI(cmd.Cmd):
             print(f"  !! {e}")
             return _refused()
 
+        if result['errors']:
+            _refused()
+        if self._json:
+            return self._out({'ok': not result['errors'], 'posted': result['posted'],
+                              'skipped': result['skipped'], 'errors': result['errors'],
+                              'journal': ref_prefix})
         print(f"\n  Import complete:")
         print(f"    Posted:   {result['posted']}")
         print(f"    Skipped:  {result['skipped']}")
         if result['errors']:
-            _refused()
             print(f"\n  Errors ({len(result['errors'])}):")
             for e in result['errors'][:20]:
                 print(f"    {e['entry']}: {e['reason']}")
@@ -2846,11 +2983,23 @@ class GridCLI(cmd.Cmd):
 
     def do_tb(self, arg):
         """Trial balance (raw: Dr column = positive, Cr column = negative).
-        Usage: tb [as-of-date]"""
-        arg = _unquote(arg)
+        Usage: tb [as-of-date] [--detail]
+
+        Default: Statement-ordered Control Trial Balance (BS -> RE.OB -> IS),
+        collapsing off-statement subledgers (AR, AP.SUB, WIP, etc.) into their
+        BS/IS control line with a Subledger Summary Schedule printed below.
+        Pass --detail for the flat alphabetical list of every posting account."""
         if not self._require_books():
             return
-        as_of = arg.strip() if arg.strip() else None
+        parts = _split_args(arg)
+        detailed = False
+        rest = []
+        for p in parts:
+            if p == '--detail':
+                detailed = True
+            else:
+                rest.append(p)
+        as_of = ' '.join(rest).strip() if rest else None
 
         if as_of:
             normalized = _normalize_date(as_of)
@@ -2860,64 +3009,139 @@ class GridCLI(cmd.Cmd):
                 return _refused()
             as_of = normalized
 
-        # Raw trial balance: no normal_balance flipping
-        with models.get_db() as db:
-            accounts = db.execute("SELECT * FROM accounts WHERE account_type='posting' ORDER BY name").fetchall()
-
         name = models.get_meta('company_name', '')
-        if self._json:
-            out, dr, cr = [], 0, 0
-            for a in accounts:
-                raw = models.get_account_balance(a['id'], date_to=as_of)
-                if raw:
-                    out.append({'account': a['name'], 'number': a['account_number'] or '',
-                                'description': a['description'] or '', 'cents': raw})
-                    dr += max(raw, 0); cr += max(-raw, 0)
-            return self._out({'as_of': as_of or '', 'rows': out,
-                              'totals': {'debit_cents': dr, 'credit_cents': cr, 'balanced': dr == cr}})
-        print(f"\n  Trial Balance{' — ' + name if name else ''}")
-        if as_of:
-            print(f"  As of: {as_of}")
-        print(f"  Display: raw (+Dr / -Cr)")
-        print()
 
-        rows = []
-        total_dr = 0
-        total_cr = 0
-        for acct in accounts:
-            raw = models.get_account_balance(acct['id'], date_to=as_of)
-            if raw == 0:
-                continue
-            if raw > 0:
-                total_dr += raw
-                rows.append((
-                    acct['account_number'] or '',
-                    acct['name'],
-                    fmt(raw),
-                    ''
+        if detailed:
+            # Flat alphabetical posting trial balance (raw: +Dr / -Cr)
+            with models.get_db() as db:
+                accounts = db.execute("SELECT * FROM accounts WHERE account_type='posting' ORDER BY name").fetchall()
+            if self._json:
+                out, dr, cr = [], 0, 0
+                for a in accounts:
+                    raw = models.get_account_balance(a['id'], date_to=as_of)
+                    if raw:
+                        out.append({'account': a['name'], 'number': a['account_number'] or '',
+                                    'description': a['description'] or '', 'cents': raw})
+                        dr += max(raw, 0); cr += max(-raw, 0)
+                return self._out({'as_of': as_of or '', 'mode': 'detail', 'rows': out,
+                                  'totals': {'debit_cents': dr, 'credit_cents': cr, 'balanced': dr == cr}})
+            print(f"\n  Trial Balance (Detailed){' — ' + name if name else ''}")
+            if as_of:
+                print(f"  As of: {as_of}")
+            print(f"  Display: raw (+Dr / -Cr)")
+            print()
+
+            rows = []
+            total_dr = 0
+            total_cr = 0
+            for acct in accounts:
+                raw = models.get_account_balance(acct['id'], date_to=as_of)
+                if raw == 0:
+                    continue
+                if raw > 0:
+                    total_dr += raw
+                    rows.append((acct['account_number'] or '', acct['name'], fmt(raw), ''))
+                else:
+                    total_cr += abs(raw)
+                    rows.append((acct['account_number'] or '', acct['name'], '', fmt(abs(raw))))
+
+            if not rows:
+                print("  (no balances)")
+                return
+
+            table(['No.', 'Account', 'Debit', 'Credit'], rows, 'llrr')
+            print(f"  {'─' * 60}")
+            print(f"  {'TOTALS':<35} {fmt(total_dr):>12}  {fmt(total_cr):>12}")
+            diff = total_dr - total_cr
+            if diff != 0:
+                print(f"  *** OUT OF BALANCE BY {fmt(abs(diff))} ***")
+        else:
+            # Default (v204): Statement-ordered Control TB + Subledger Schedules
+            tb = models.get_control_trial_balance(as_of)
+            if self._json:
+                return self._out({
+                    'as_of': as_of or '',
+                    'mode': 'control',
+                    'rows': [
+                        {
+                            'account': r['name'],
+                            'number': r['account_number'],
+                            'description': r['description'],
+                            'cents': r['raw_cents'],
+                            'report': r['report_name'],
+                            'section': r['section'],
+                            'is_control': r['is_control'],
+                            'schedule_label': r['schedule_label'],
+                            'leaf_count': r['leaf_count'],
+                        }
+                        for r in tb['rows']
+                    ],
+                    'totals': {
+                        'debit_cents': tb['total_dr'],
+                        'credit_cents': tb['total_cr'],
+                        'balanced': tb['balanced'],
+                    },
+                    'subledgers': [
+                        {
+                            'control_account': s['control_name'],
+                            'control_description': s['control_desc'],
+                            'statement': s['statement'],
+                            'schedule': s['schedule_label'],
+                            'description': s['schedule_desc'],
+                            'net_cents': s['net_raw_cents'],
+                            'ties': s['ties'],
+                            'rows': [
+                                {
+                                    'account': la['name'],
+                                    'number': la['account_number'],
+                                    'description': la['description'],
+                                    'cents': la['raw_cents'],
+                                }
+                                for la in s['rows']
+                            ],
+                        }
+                        for s in tb['subledgers']
+                    ],
+                })
+
+            print(f"\n  Trial Balance{' — ' + name if name else ''}")
+            if as_of:
+                print(f"  As of: {as_of}")
+            print(f"  Display: raw (+Dr / -Cr) · Control TB (use 'tb --detail' for flat list)")
+            print()
+
+            if not tb['rows']:
+                print("  (no balances)")
+                return
+
+            trows = []
+            for r in tb['rows']:
+                ref = f"See Sched. {r['schedule_label']} ({r['leaf_count']})" if r['is_control'] else r['report_name']
+                trows.append((
+                    r['account_number'],
+                    r['name'],
+                    ref,
+                    fmt(r['debit']) if r['debit'] else '',
+                    fmt(r['credit']) if r['credit'] else '',
                 ))
-            else:
-                total_cr += abs(raw)
-                rows.append((
-                    acct['account_number'] or '',
-                    acct['name'],
-                    '',
-                    fmt(abs(raw))
-                ))
+            table(['No.', 'Account', 'Report / Sched.', 'Debit', 'Credit'], trows, 'lllrr')
+            print(f"  {'─' * 72}")
+            print(f"  {'TOTALS':<45} {fmt(tb['total_dr']):>12}  {fmt(tb['total_cr']):>12}")
+            diff = tb['total_dr'] - tb['total_cr']
+            if diff != 0:
+                print(f"  *** OUT OF BALANCE BY {fmt(abs(diff))} ***")
 
-        if not rows:
-            print("  (no balances)")
-            return
-
-        table(['No.', 'Account', 'Debit', 'Credit'], rows, 'llrr')
-
-        print(f"  {'─' * 60}")
-        dr_str = fmt(total_dr)
-        cr_str = fmt(total_cr)
-        print(f"  {'TOTALS':<35} {dr_str:>12}  {cr_str:>12}")
-        diff = total_dr - total_cr
-        if diff != 0:
-            print(f"  *** OUT OF BALANCE BY {fmt(abs(diff))} ***")
+            for sub in tb['subledgers']:
+                print(f"\n  ── Subledger Schedule: {sub['schedule_label']} — {sub['schedule_desc'] or sub['control_desc']} (Control: {sub['control_name']} on {sub['statement']}) ──")
+                srows = [
+                    (la['account_number'], la['name'], la['description'],
+                     fmt(la['debit']) if la['debit'] else '',
+                     fmt(la['credit']) if la['credit'] else '')
+                    for la in sub['rows']
+                ]
+                table(['No.', 'Account', 'Description', 'Debit', 'Credit'], srows, 'lllrr')
+                print(f"  Schedule {sub['schedule_label']} Net (ties to {sub['control_name']}): "
+                      f"{fmt(sub['net_raw_cents'])}")
 
     def do_reports(self, arg):
         """List all reports."""
@@ -2979,6 +3203,9 @@ class GridCLI(cmd.Cmd):
         try:
             old_desc = rpt['description']
             models.update_report(rpt['id'], description=new_desc)
+            if self._json:
+                return self._out({'ok': True, 'report': rpt['name'], 'old_description': old_desc,
+                                  'description': new_desc})
             print(f"  Report updated: {rpt['name']}")
             print(f"    Old: {old_desc}")
             print(f"    New: {new_desc}")
@@ -3010,6 +3237,30 @@ class GridCLI(cmd.Cmd):
         date_to = parts[2] if len(parts) > 2 else rpt.get('period_end', '')
 
         data = models.compute_report_column(rpt['id'], date_from or None, date_to or None)
+        if self._json:
+            jrows = []
+            for item, balance in data:
+                itype = item['item_type']
+                desc = item['description'] or item.get('acct_desc', '') or ''
+                if itype == 'label' and not desc and item.get('sep_style') in ('single', 'double'):
+                    itype = 'separator'
+                jrows.append({
+                    'id': item['id'],
+                    'item_type': itype,
+                    'account': item.get('acct_name') or '',
+                    'description': desc,
+                    'indent': item.get('indent', 0) or 0,
+                    'cents': balance if itype in ('account', 'total') else None,
+                    'computed': item.get('computed') or '',
+                })
+            return self._out({
+                'report': rpt['name'],
+                'description': rpt['description'] or '',
+                'company': models.get_meta('company_name', ''),
+                'date_from': date_from or '',
+                'date_to': date_to or '',
+                'rows': jrows,
+            })
 
         name = models.get_meta('company_name', '')
         print(f"\n  {rpt['name']} — {rpt['description']}")
@@ -3166,6 +3417,11 @@ class GridCLI(cmd.Cmd):
                     writer.writerow([desc, acct_name, itype, bal_str])
 
             row_count = sum(1 for item, _ in data if item['item_type'] != 'separator')
+            if self._json:
+                return self._out({'ok': True, 'path': os.path.abspath(filename),
+                                  'report': rpt['name'], 'description': rpt['description'],
+                                  'date_from': date_from or '', 'date_to': date_to or '',
+                                  'rows': row_count})
             print(f"  ✓ Exported: {filename}")
             print(f"    Report: {rpt['name']} — {rpt['description']}")
             if date_from or date_to:
@@ -3216,6 +3472,10 @@ class GridCLI(cmd.Cmd):
         with open(fname, 'w') as f:
             _json.dump(payload, f, indent=1)
         m = payload['meta']
+        if self._json:
+            return self._out({'ok': True, 'path': fname, 'meta': m,
+                              'accounts': len(payload['accounts']),
+                              'comparative_years': [c['fiscal_year'] for c in payload['comparatives']]})
         print(f"  Wrote {fname}")
         print(f"  {m['itemized_transactions']} transactions itemized "
               f"({m['py_start']} .. {m['cy_end']}); "
@@ -3369,15 +3629,17 @@ class GridCLI(cmd.Cmd):
         print(f"    Subject: {inv['email_draft']['subject']}")
 
     def do_exporttb(self, arg):
-        """Export trial balance to CSV file.
-        Usage: exporttb [filename] [as-of-date]
+        """Export trial balance to CSV (or PDF when filename ends with .pdf).
+        Usage: exporttb [filename] [as-of-date] [--detail]
 
-        Columns: Account Number, Name, Description, Normal Balance, Debit, Credit, Raw Balance
+        Default (v204): Control Trial Balance in statement order + attached
+        Subledger Summary Schedules. Pass --detail for flat posting accounts.
 
         Examples:
           exporttb
-          exporttb trial_balance.csv
           exporttb trial_balance.csv 2025-12-31
+          exporttb trial_balance.pdf 2025-12-31
+          exporttb trial_balance_full.csv 2025-12-31 --detail
         """
         if not self._require_books():
             return
@@ -3385,9 +3647,12 @@ class GridCLI(cmd.Cmd):
         parts = _split_args(arg)
         filename = None
         as_of = None
+        detailed = False
 
         for p in parts:
-            if p.endswith('.csv') or (not _normalize_date(p) and len(p) != 10):
+            if p == '--detail':
+                detailed = True
+            elif p.endswith(('.csv', '.pdf')) or (not _normalize_date(p) and len(p) != 10):
                 filename = p
             else:
                 normalized = _normalize_date(p)
@@ -3404,50 +3669,98 @@ class GridCLI(cmd.Cmd):
         if not _check_workspace(os.path.abspath(filename)):
             return
 
-        with models.get_db() as db:
-            accounts = db.execute("SELECT * FROM accounts WHERE account_type='posting' ORDER BY name").fetchall()
+        company = models.get_meta('company_name', '')
 
         try:
-            with open(filename, 'w', newline='', encoding='utf-8') as f:
-                writer = csv.writer(f)
-                writer.writerow(['Account Number', 'Name', 'Description', 'Normal Balance', 'Debit', 'Credit', 'Raw Balance'])
+            if filename.lower().endswith('.pdf'):
+                import pdf_reports
+                pdf_bytes = pdf_reports.tb_pdf(company or 'My Books', as_of=as_of, detailed=detailed)
+                with open(filename, 'wb') as f:
+                    f.write(pdf_bytes)
+                if detailed:
+                    accts, total_dr, total_cr = models.get_trial_balance(as_of)
+                    row_count = len(accts)
+                    sub_count = 0
+                else:
+                    tb = models.get_control_trial_balance(as_of)
+                    row_count = len(tb['rows'])
+                    total_dr, total_cr = tb['total_dr'], tb['total_cr']
+                    sub_count = len(tb['subledgers'])
+            elif detailed:
+                with models.get_db() as db:
+                    accounts = db.execute("SELECT * FROM accounts WHERE account_type='posting' ORDER BY name").fetchall()
+                with open(filename, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['Account Number', 'Name', 'Description', 'Normal Balance', 'Debit', 'Credit', 'Raw Balance'])
+                    row_count = 0
+                    total_dr = 0
+                    total_cr = 0
+                    for acct in accounts:
+                        raw = models.get_account_balance(acct['id'], date_to=as_of)
+                        if raw == 0:
+                            continue
+                        if raw > 0:
+                            dr_str, cr_str = fmt_plain(raw), '0.00'
+                            total_dr += raw
+                        else:
+                            dr_str, cr_str = '0.00', fmt_plain(abs(raw))
+                            total_cr += abs(raw)
+                        writer.writerow([
+                            acct['account_number'] or '', acct['name'], acct['description'],
+                            acct['normal_balance'], dr_str, cr_str, fmt_plain(raw)
+                        ])
+                        row_count += 1
+                sub_count = 0
+            else:
+                tb = models.get_control_trial_balance(as_of)
+                with open(filename, 'w', newline='', encoding='utf-8') as f:
+                    writer = csv.writer(f)
+                    writer.writerow(['Account Number', 'Name', 'Description', 'Report / Schedule', 'Normal Balance', 'Debit', 'Credit', 'Raw Balance'])
+                    for r in tb['rows']:
+                        ref = f"See Schedule {r['schedule_label']}" if r['is_control'] else r['report_name']
+                        writer.writerow([
+                            r['account_number'], r['name'], r['description'], ref, r['normal_balance'],
+                            fmt_plain(r['debit']) if r['debit'] else '0.00',
+                            fmt_plain(r['credit']) if r['credit'] else '0.00',
+                            fmt_plain(r['raw_cents']),
+                        ])
+                    for sub in tb['subledgers']:
+                        writer.writerow([])
+                        writer.writerow([
+                            '', f"SUBLEDGER SCHEDULE: {sub['schedule_label']}",
+                            sub['schedule_desc'] or sub['control_desc'],
+                            f"Control: {sub['control_name']}", '', '', '', ''
+                        ])
+                        for la in sub['rows']:
+                            writer.writerow([
+                                la['account_number'], la['name'], la['description'],
+                                sub['schedule_label'], la['normal_balance'],
+                                fmt_plain(la['debit']) if la['debit'] else '0.00',
+                                fmt_plain(la['credit']) if la['credit'] else '0.00',
+                                fmt_plain(la['raw_cents']),
+                            ])
+                row_count = len(tb['rows'])
+                total_dr, total_cr = tb['total_dr'], tb['total_cr']
+                sub_count = len(tb['subledgers'])
 
-                row_count = 0
-                total_dr = 0
-                total_cr = 0
-                for acct in accounts:
-                    raw = models.get_account_balance(acct['id'], date_to=as_of)
-                    if raw == 0:
-                        continue
-
-                    if raw > 0:
-                        dr_str = fmt_plain(raw)
-                        cr_str = '0.00'
-                        total_dr += raw
-                    else:
-                        dr_str = '0.00'
-                        cr_str = fmt_plain(abs(raw))
-                        total_cr += abs(raw)
-
-                    writer.writerow([
-                        acct['account_number'] or '',
-                        acct['name'],
-                        acct['description'],
-                        acct['normal_balance'],
-                        dr_str,
-                        cr_str,
-                        fmt_plain(raw)
-                    ])
-                    row_count += 1
-
-            company = models.get_meta('company_name', '')
+            diff = total_dr - total_cr
+            if self._json:
+                import hashlib
+                with open(filename, 'rb') as hf:
+                    sha256 = hashlib.sha256(hf.read()).hexdigest()
+                return self._out({'ok': True, 'path': os.path.abspath(filename),
+                                  'company': company, 'as_of': as_of or '',
+                                  'mode': 'detail' if detailed else 'control',
+                                  'accounts': row_count, 'subledgers': sub_count,
+                                  'total_debit_cents': total_dr,
+                                  'total_credit_cents': total_cr, 'diff_cents': diff,
+                                  'balanced': diff == 0, 'sha256': sha256})
             print(f"  ✓ Exported: {filename}")
             if company:
                 print(f"    Company: {company}")
             if as_of:
                 print(f"    As of:   {as_of}")
-            print(f"    Accounts with balances: {row_count}")
-            diff = total_dr - total_cr
+            print(f"    Accounts with balances: {row_count}" + (f" ({sub_count} subledger schedule(s))" if sub_count else ''))
             if diff != 0:
                 print(f"    *** OUT OF BALANCE BY {fmt(abs(diff))} ***")
         except OSError as e:
@@ -3485,6 +3798,13 @@ class GridCLI(cmd.Cmd):
 
         res = models.learn_rules_from_history(
             source_account=src or None, include_weak=weak, **kw)
+        if self._json:
+            if accept:
+                take = [{'keyword': p['keyword'], 'account': p['account']}
+                        for p in res['proposals'] if p['verdict'] == 'rule' and not p['covered_by_existing']]
+                wrote = models.create_rules_from_history(take) if take else {'written': [], 'refused': [], 'counts': {'written': 0, 'refused': 0}}
+                return self._out(dict(res, accepted=wrote))
+            return self._out(res)
 
         print(f"  Basis: {res['basis']}")
         print(f"  Scanned {res['transactions_scanned']} two-line transactions, "
@@ -3577,6 +3897,9 @@ class GridCLI(cmd.Cmd):
             return _refused()
 
         models.save_import_rule(None, keyword, account, tax, pri)
+        if self._json:
+            return self._out({'ok': True, 'keyword': keyword, 'account': account,
+                              'tax_code': tax or '', 'priority': pri})
         print(f"  ✓ Rule added: '{keyword}' → {account} (tax: {tax or 'none'}, priority: {pri})")
 
     def do_editrule(self, arg):
@@ -3635,6 +3958,9 @@ class GridCLI(cmd.Cmd):
 
         models.save_import_rule(rule_id, keyword, account, tax, pri,
                                 rule['notes'] if 'notes' in rule.keys() else '')
+        if self._json:
+            return self._out({'ok': True, 'id': rule_id, 'keyword': keyword, 'account': account,
+                              'tax_code': tax or '', 'priority': pri})
         print(f"  ✓ Rule #{rule_id} updated: '{keyword}' → {account} (tax: {tax or 'none'}, priority: {pri})")
 
     def do_delrule(self, arg):
@@ -3670,6 +3996,9 @@ class GridCLI(cmd.Cmd):
             return _refused()
 
         models.delete_import_rule(rule_id)
+        if self._json:
+            return self._out({'ok': True, 'id': rule_id, 'keyword': rule['keyword'],
+                              'account': rule['account_name']})
         print(f"  ✓ Rule #{rule_id} deleted: '{rule['keyword']}' → {rule['account_name']}")
 
     # ─── reconciliation ──────────────────────────────────────────
@@ -3865,6 +4194,8 @@ class GridCLI(cmd.Cmd):
         except ValueError as e:
             print(f"  !! {e}")
             return _refused()
+        if self._json:
+            return self._out({'ok': True, 'account': acct['name'], 'line_id': lid})
         print(f"  ✓ Pin removed ({acct['name']} line {lid}).")
 
     def do_pins(self, arg):
@@ -4036,6 +4367,11 @@ class GridCLI(cmd.Cmd):
             print(f"  !! {e}")
             return _refused()
         tc = models.get_tax_code(code)
+        if self._json:
+            return self._out({'ok': True, 'code': code, 'rate_percent': tc['rate_percent'],
+                              'paid_account': tc['paid_account'] or 'GST.IN',
+                              'collected_account': tc['collected_account'] or 'GST.OUT',
+                              'description': tc['description'] or ''})
         print(f"  ✓ Tax code {code}: {tc['rate_percent']}%, paid to {tc['paid_account'] or 'GST.IN'}, "
               f"collected to {tc['collected_account'] or 'GST.OUT'}.")
 
@@ -4133,7 +4469,10 @@ class GridCLI(cmd.Cmd):
             return
         arg = _unquote(arg)
         if not arg:
-            print(f"  Company: {models.get_meta('company_name', '(unnamed)')}")
+            name = models.get_meta('company_name', '')
+            if self._json:
+                return self._out({'company_name': name})
+            print(f"  Company: {name or '(unnamed)'}")
             return
         try:
             models.set_fiscal_settings(company_name=arg, via='cli')
@@ -4141,6 +4480,8 @@ class GridCLI(cmd.Cmd):
             print(f"  !! {e}")
             return _refused()
         self.prompt = f'Grid/{arg}> '
+        if self._json:
+            return self._out({'ok': True, 'company_name': arg})
         print(f"  ✓ Company name: {arg}")
 
     # ─── Validate ─────────────────────────────────────────────
@@ -4160,6 +4501,9 @@ class GridCLI(cmd.Cmd):
         errors = [i for i in issues if i['level'] == 'error']
         warnings = [i for i in issues if i['level'] == 'warning']
         ok = [i for i in issues if i['level'] == 'ok']
+        if self._json:
+            return self._out({'ok': not errors, 'errors': errors, 'warnings': warnings,
+                              'issues': issues})
 
         if ok:
             print(f"\n  {ok[0]['message']}")
@@ -4210,6 +4554,8 @@ class GridCLI(cmd.Cmd):
             date_to = models.normalize_date(parts[2])
 
         result = models.trace_account(acct_name, date_from, date_to)
+        if self._json:
+            return self._out(dict(result, account=acct_name, date_from=date_from or '', date_to=date_to or ''))
 
         if result['display'] == 0 and not result['contributors']:
             print(f"\n  {acct_name}: not found on any report or has no activity.")
@@ -4281,6 +4627,14 @@ class GridCLI(cmd.Cmd):
 
         if not parts:
             js = models.aje_journals()
+            if self._json:
+                return self._out({'journals': [
+                    {'name': j['name'], 'description': j['description'] or '',
+                     'entries': len(models.aje_groups(j['id'])),
+                     'balance_cents': models.get_account_balance(j['id']),
+                     'next_ref': models.next_aje_ref(j['id'])}
+                    for j in js
+                ]})
             if not js:
                 print("  No years of adjusting entries yet.")
                 print("  Set one up with:  aje new")
@@ -4304,6 +4658,10 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  !! {e}")
                 return _refused()
+            if self._json:
+                return self._out({'ok': True, 'action': 'new', 'journal': acct['name'],
+                                  'description': acct['description'] or '',
+                                  'next_ref': models.next_aje_ref(acct['id'])})
             print(f"  ✓ {acct['name']} — {acct['description']}")
             print(f"    First entry will be {models.next_aje_ref(acct['id'])}")
             return
@@ -4318,6 +4676,9 @@ class GridCLI(cmd.Cmd):
                 return _refused()
             try:
                 n = models.delete_aje(acct['id'], parts[2])
+                if self._json:
+                    return self._out({'ok': True, 'action': 'del', 'journal': acct['name'],
+                                      'ref': parts[2], 'lines_removed': n})
                 print(f"  ✓ {parts[2]} removed ({n} lines).")
             except ValueError as e:
                 print(f"  !! {e}")
@@ -4365,6 +4726,12 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  !! {e}")
                 return _refused()
+            if self._json:
+                return self._out({'ok': True, 'action': 'post', 'journal': acct['name'],
+                                  'ref': v['ref'], 'txn_ids': v['txn_ids'],
+                                  'debit_cents': v['debit_cents'], 'credit_cents': v['credit_cents'],
+                                  'journal_balance_cents': models.get_account_balance(acct['id']),
+                                  'next_ref': models.next_aje_ref(acct['id'])})
             print(f"  ✓ {v['ref']} posted — {len(v['txn_ids'])} legs, "
                   f"Dr {models.fmt_amount_plain(v['debit_cents'])} "
                   f"Cr {models.fmt_amount_plain(v['credit_cents'])}")
@@ -4378,6 +4745,9 @@ class GridCLI(cmd.Cmd):
             print(f"  '{parts[0]}' is not a year of adjusting entries. Try:  aje")
             return _refused()
         groups = models.aje_groups(acct['id'])
+        if self._json:
+            return self._out({'journal': acct['name'], 'description': acct['description'] or '',
+                              'entries': groups, 'next_ref': models.next_aje_ref(acct['id'])})
         if not groups:
             print(f"  {acct['name']} has no adjustments yet. First will be "
                   f"{models.next_aje_ref(acct['id'])}.")
@@ -4409,10 +4779,14 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  {e}")
                 return _refused()
+            if self._json:
+                return self._out(dict(r, ok=True))
             print(f"  ✓ Working year-end: {r['working_ye']}")
             print(f"    Posting closes after {r['ceiling']}")
         else:
             a = models.fiscal_anchor()
+            if self._json:
+                return self._out({'anchor': a, 'ceiling': models.fiscal_ceiling() or ''})
             if not a:
                 print("  Fiscal year end: (not set)")
                 print("  Set one with: fye YYYY-MM-DD")
@@ -4441,10 +4815,15 @@ class GridCLI(cmd.Cmd):
             except ValueError as e:
                 print(f"  {e}")
                 return _refused()
+            if self._json:
+                return self._out(dict(r, ok=True))
             print(f"  ✓ Posting now closes after {r['ceiling']}")
         else:
             mode = models.get_meta('fy_ceiling_mode', 'cy') or 'cy'
             anchor = models.fiscal_anchor()
+            if self._json:
+                return self._out({'mode': mode, 'working_ye': anchor['cy_end'] if anchor else '',
+                                  'ceiling': models.fiscal_ceiling() or ''})
             print(f"  Working year-end:   {anchor['cy_end'] if anchor else '(not set)'}")
             print(f"  Posting closes:     {models.fiscal_ceiling() or '(none)'}"
                   f" ({'one year ahead' if mode == 'next' else 'same as working YE'})")
@@ -4555,17 +4934,22 @@ for _n in ('do_importcsv', 'do_importofx', 'do_importgl'):
     getattr(GridCLI, _n).__doc__ += GridCLI._IMPORT_HELP
 
 
-def _restore(path, parts):
+def _restore(path, parts, as_json=False):
     """The restore door for both the shell and one-shot (models.restore_backup)."""
     if not _check_workspace(path):
         return
     if not parts:
         snaps = models.list_backups(path)
+        if as_json:
+            return {'ok': True, 'snapshots': [
+                {'file': os.path.basename(p), 'path': p, 'size_bytes': os.path.getsize(p)}
+                for p in snaps
+            ]}
         for p in snaps:
             print(f"  {os.path.basename(p)}   {os.path.getsize(p):>12,} bytes")
         print(f"  {len(snaps)} snapshot(s) in {os.path.join(os.path.dirname(os.path.abspath(path)), 'backups')}"
               if snaps else "  No snapshots of these books yet.")
-        return
+        return None
     if len(parts) != 1:
         print("  Usage: restore <snapshot>   (see: help restore)")
         return _refused()
@@ -4574,9 +4958,153 @@ def _restore(path, parts):
     except ValueError as e:
         print(f"  !! {e}")
         return _refused()
+    if as_json:
+        return {'ok': True, **r}
     print(f"  ✓ Restored from {r['from']}")
     print(f"    The books it replaced ({', '.join(r['moved']) or 'nothing was there'}) "
           f"are in {r['set_aside']}")
+    return None
+
+
+def _rehearse_state():
+    """Capture posting account balances (raw cents) and txn count for --rehearse diff."""
+    with models.get_db() as db:
+        rows = db.execute("""
+            SELECT a.name, a.description, COALESCE(SUM(l.amount), 0) AS bal
+            FROM accounts a
+            LEFT JOIN lines l ON l.account_id = a.id
+            WHERE a.account_type = 'posting'
+            GROUP BY a.id
+            ORDER BY a.name
+        """).fetchall()
+        txn_count = db.execute("SELECT COUNT(*) FROM transactions").fetchone()[0]
+    return {
+        'balances': {r['name']: (int(r['bal']), r['description'] or '') for r in rows},
+        'txn_count': int(txn_count),
+    }
+
+
+def _rehearse_diff(before, after, issues):
+    """Compute exact before/after trial-balance and validation diff for --rehearse."""
+    b_map = before['balances']
+    a_map = after['balances']
+    all_names = sorted(set(b_map.keys()) | set(a_map.keys()))
+    moved = []
+    for name in all_names:
+        b_bal, b_desc = b_map.get(name, (0, ''))
+        a_bal, a_desc = a_map.get(name, (0, ''))
+        if b_bal != a_bal:
+            moved.append({
+                'account': name,
+                'description': a_desc or b_desc,
+                'before_cents': b_bal,
+                'after_cents': a_bal,
+                'delta_cents': a_bal - b_bal,
+            })
+    errors = [i for i in issues if i.get('level') == 'error']
+    warnings = [i for i in issues if i.get('level') == 'warning']
+    tb_net = sum(b for b, _ in a_map.values())
+    return {
+        'moved_accounts': moved,
+        'accounts_added': sorted(set(a_map.keys()) - set(b_map.keys())),
+        'accounts_removed': sorted(set(b_map.keys()) - set(a_map.keys())),
+        'txn_count_before': before['txn_count'],
+        'txn_count_after': after['txn_count'],
+        'txn_delta': after['txn_count'] - before['txn_count'],
+        'tb_balanced_after': tb_net == 0,
+        'tb_net_cents': tb_net,
+        'validate_errors': errors,
+        'validate_warnings': warnings,
+    }
+
+
+def _print_rehearse_diff(diff):
+    print("\n  ── Rehearsal diff (live books were NOT modified) ──")
+    print(f"  Transactions: {diff['txn_count_before']} -> {diff['txn_count_after']}"
+          f" ({diff['txn_delta']:+d})")
+    if diff['accounts_added']:
+        print(f"  Accounts added: {', '.join(diff['accounts_added'])}")
+    if diff['accounts_removed']:
+        print(f"  Accounts removed: {', '.join(diff['accounts_removed'])}")
+    if diff['moved_accounts']:
+        print(f"  Balances moved ({len(diff['moved_accounts'])}):")
+        for m in diff['moved_accounts']:
+            print(f"    {m['account']:<18} {fmt(m['before_cents']):>14} -> {fmt(m['after_cents']):>14}"
+                  f"  (delta {fmt(m['delta_cents'])})")
+    else:
+        print("  Balances moved: none")
+    print(f"  TB balanced: {'yes' if diff['tb_balanced_after'] else 'NO (' + fmt(diff['tb_net_cents']) + ')'}"
+          f" · validate: {len(diff['validate_errors'])} error(s), {len(diff['validate_warnings'])} warning(s)")
+
+
+def _run_one_captured(cli, cmd_line, as_json):
+    """Run one CLI command, returning (ok, parsed_result_or_None)."""
+    global _REFUSED
+    _REFUSED = False
+    if as_json:
+        words = (cmd_line or '').lower().split()
+        own_opt = words[:2] == ['gifi', 'export']
+        run_line = cmd_line
+        if not own_opt and not re.search(r'(^|\s)--json(?=\s|$)', run_line):
+            run_line = f"{run_line} --json"
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                cli.onecmd(run_line)
+        except Exception as e:
+            if 'readonly' in str(e).lower():
+                _REFUSED = True
+                return False, {'ok': False, 'refused': f"Read-only mode (--ro): cannot write to these books ({e})."}
+            raise
+        raw = buf.getvalue().strip()
+        try:
+            parsed = json.loads(raw) if raw else {'ok': not _REFUSED}
+        except ValueError:
+            parsed = {'ok': not _REFUSED, ('refused' if _REFUSED else 'message'): raw}
+        return (not _REFUSED), parsed
+    try:
+        cli.onecmd(cmd_line)
+    except Exception as e:
+        if 'readonly' in str(e).lower():
+            _REFUSED = True
+            print(f"  !! Read-only mode (--ro): cannot write to these books ({e}).")
+            return False, None
+        raise
+    return (not _REFUSED), None
+
+
+def _run_batch(cli, raw_lines, as_json=False):
+    """v203: Fail-fast batch runner. Skips blanks and '#' comments; stops on first refusal."""
+    commands = []
+    for lineno, raw in enumerate(raw_lines, 1):
+        s = raw.strip()
+        if not s or s.startswith('#'):
+            continue
+        commands.append((lineno, s))
+
+    results = []
+    stopped_at = None
+    ok = True
+    for lineno, cmd_line in commands:
+        if not as_json:
+            print(f"  [{lineno}] {cmd_line}")
+        step_ok, parsed = _run_one_captured(cli, cmd_line, as_json=as_json)
+        if as_json:
+            results.append({'line': lineno, 'cmd': cmd_line, 'ok': step_ok, 'result': parsed})
+        if not step_ok:
+            ok = False
+            stopped_at = lineno
+            if not as_json:
+                print(f"  !! Batch stopped at line {lineno} (refused).")
+            break
+
+    return {
+        'ok': ok,
+        'ran': len(results) if as_json else (commands.index((stopped_at, next(c for l, c in commands if l == stopped_at))) + 1 if stopped_at is not None else len(commands)),
+        'total': len(commands),
+        'stopped_at': stopped_at,
+        'results': results,
+    }
 
 
 def main():
@@ -4601,12 +5129,49 @@ def main():
         cli.onecmd(_oneshot_command(args))
         sys.exit(1 if _REFUSED else 0)
 
-    # First arg = db path
+    # First arg = db path (optional --force/-f, --ro/--read-only, --rehearse, --batch, --script <file>)
     force = False
+    read_only = False
+    rehearse = False
+    batch = False
+    script_path = None
     for flag in ('--force', '-f'):
         if flag in args:
             args = [a for a in args if a != flag]
             force = True
+    for flag in ('--ro', '--read-only'):
+        if flag in args:
+            args = [a for a in args if a != flag]
+            read_only = True
+    if '--rehearse' in args:
+        args = [a for a in args if a != '--rehearse']
+        rehearse = True
+    if '--batch' in args:
+        args = [a for a in args if a != '--batch']
+        batch = True
+    if '--script' in args:
+        idx = args.index('--script')
+        if idx + 1 >= len(args):
+            print("  --script requires a file path.")
+            sys.exit(1)
+        script_path = args[idx + 1]
+        args = args[:idx] + args[idx + 2:]
+
+    as_json = '--json' in args[1:] and [a.lower() for a in args[1:3]] != ['gifi', 'export']
+
+    def _fail_early(msg):
+        if as_json:
+            print(json.dumps({'ok': False, 'refused': msg}, indent=1))
+        else:
+            print(f"  !! {msg}")
+        sys.exit(1)
+
+    if not args:
+        _fail_early("Missing books.db path.")
+    if read_only and rehearse:
+        _fail_early("Cannot combine --ro and --rehearse (--rehearse runs against an isolated scratch copy).")
+    if batch and script_path:
+        _fail_early("Cannot combine --batch (stdin) and --script <file>.")
 
     db_path = os.path.expanduser(args[0])
     if os.path.isdir(db_path):
@@ -4615,26 +5180,134 @@ def main():
     # v182: restore must work on books too damaged (or too empty) to open, so
     # it runs WITHOUT opening them first.
     if len(args) > 1 and args[1].lower() == 'restore':
-        _restore(db_path, args[2:])
+        r_parts = [a for a in args[2:] if a != '--json']
+        if as_json:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                res = _restore(db_path, r_parts, as_json=True)
+            if res is not None:
+                print(json.dumps(res, indent=1, default=str))
+            else:
+                msg = ' '.join(buf.getvalue().split())
+                print(json.dumps({'ok': False, 'refused': msg}, indent=1))
+        else:
+            _restore(db_path, r_parts)
         sys.exit(1 if _REFUSED else 0)
+
+    is_batch = batch or (script_path is not None)
+    if is_batch:
+        extra = [a for a in args[1:] if a != '--json']
+        if extra:
+            _fail_early(f"--batch/--script does not take an inline command ({' '.join(extra)}).")
+        if script_path is not None:
+            if not os.path.exists(script_path):
+                _fail_early(f"Script file not found: '{script_path}'")
+            with open(script_path, encoding='utf-8') as sf:
+                raw_lines = sf.readlines()
+        else:
+            raw_lines = sys.stdin.readlines()
+    elif rehearse and len(args) == 1:
+        _fail_early("--rehearse requires a command, --batch, or --script <file>.")
+
+    # v203: --rehearse snapshots the live book (including live WAL frames) into a
+    # throwaway temp directory, runs the command(s) there, and reports the exact
+    # before/after TB diff without touching the live file.
+    if rehearse:
+        if as_json:
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                ok_ws = _check_workspace(db_path)
+            if not ok_ws:
+                _fail_early(' '.join(buf.getvalue().split()))
+        else:
+            if not _check_workspace(db_path):
+                sys.exit(1)
+        if not os.path.exists(db_path):
+            _fail_early(f"File not found: {db_path}")
+        with tempfile.TemporaryDirectory(prefix='gridtrx_rehearse_') as tmpdir:
+            tmp_db = os.path.join(tmpdir, os.path.basename(db_path))
+            try:
+                models.snapshot_to(db_path, tmp_db)
+            except ValueError as e:
+                _fail_early(str(e))
+            try:
+                if as_json:
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        opened = cli.set_books(tmp_db, force=False, read_only=False, _trusted_temp=True)
+                    sys.stderr.write(buf.getvalue())
+                    if not opened:
+                        _fail_early(' '.join(buf.getvalue().split()))
+                else:
+                    opened = cli.set_books(tmp_db, force=False, read_only=False, _trusted_temp=True)
+                    if not opened:
+                        sys.exit(1)
+                    print("  [REHEARSE] Working on isolated copy — live books will NOT be touched.")
+
+                before = _rehearse_state()
+                if is_batch:
+                    batch_res = _run_batch(cli, raw_lines, as_json=as_json)
+                    ok = batch_res['ok']
+                else:
+                    cmd_str = _oneshot_command([a for a in args[1:] if a != '--json'])
+                    ok, step_res = _run_one_captured(cli, cmd_str, as_json=as_json)
+                after = _rehearse_state()
+                issues = models.validate_report_chain()
+                diff = _rehearse_diff(before, after, issues)
+            finally:
+                models.set_db_path(None)
+
+        if as_json:
+            if is_batch:
+                out = dict(batch_res)
+                out['rehearsed'] = True
+                out['live_path'] = os.path.abspath(db_path)
+                out['diff'] = diff
+            else:
+                out = {
+                    'ok': ok,
+                    'rehearsed': True,
+                    'live_path': os.path.abspath(db_path),
+                    'result': step_res,
+                    'diff': diff,
+                }
+            print(json.dumps(out, indent=1, default=str))
+        else:
+            _print_rehearse_diff(diff)
+        sys.exit(0 if ok else 1)
 
     # With --json the books-opened banner goes to stderr: stdout is the JSON,
     # and books that will not open say so as JSON too.
-    if '--json' in args[1:] and [a.lower() for a in args[1:3]] != ['gifi', 'export']:
+    if as_json:
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            opened = cli.set_books(db_path, force=force)
+            opened = cli.set_books(db_path, force=force, read_only=read_only)
         sys.stderr.write(buf.getvalue())
         if not opened:
             print(json.dumps({'ok': False, 'refused': ' '.join(buf.getvalue().split())}, indent=1))
     else:
-        opened = cli.set_books(db_path, force=force)
+        opened = cli.set_books(db_path, force=force, read_only=read_only)
     if not opened:
         sys.exit(1)
 
+    if is_batch:
+        try:
+            batch_res = _run_batch(cli, raw_lines, as_json=as_json)
+        finally:
+            models.set_db_path(None)
+        if as_json:
+            print(json.dumps(batch_res, indent=1, default=str))
+        sys.exit(0 if batch_res['ok'] else 1)
+
     if len(args) > 1:
         # One-shot mode: run command and exit — non-zero if it refused.
-        cli.onecmd(_oneshot_command(args[1:]))
+        try:
+            cli.onecmd(_oneshot_command(args[1:]))
+        except Exception as e:
+            if 'readonly' in str(e).lower():
+                print(f"  !! Read-only mode (--ro): cannot write to these books ({e}).")
+                sys.exit(1)
+            raise
         sys.exit(1 if _REFUSED else 0)
     else:
         # Interactive mode with file pre-opened

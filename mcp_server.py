@@ -682,29 +682,83 @@ def get_ledger(
 
 
 @mcp.tool()
-def trial_balance(db_path: str, as_of_date: str = "") -> dict:
-    """Get the trial balance — all posting accounts with non-zero balances, split into Dr/Cr columns."""
+def trial_balance(db_path: str, as_of_date: str = "", detailed: bool = False) -> dict:
+    """Get the trial balance split into Dr/Cr columns.
+
+    detailed=False (default, v204): Statement-ordered Control TB (BS -> RE.OB -> IS),
+    collapsing off-statement subledgers (AR, AP.SUB, WIP, etc.) into their BS/IS
+    control account with matching Subledger Summary Schedules in `subledgers`.
+    detailed=True: Flat alphabetical list of every non-zero posting account."""
     _init(db_path)
-    accounts, total_dr, total_cr = models.get_trial_balance(
-        as_of_date=as_of_date or None,
-    )
+    if detailed:
+        accounts, total_dr, total_cr = models.get_trial_balance(
+            as_of_date=as_of_date or None,
+        )
+        return {
+            "mode": "detail",
+            "accounts": [
+                {
+                    "name": a["name"],
+                    "description": a["description"],
+                    "normal_balance": a["normal_balance"],
+                    "debit_cents": a["debit"],
+                    "debit_formatted": models.fmt_amount(a["debit"]) if a["debit"] else "",
+                    "credit_cents": a["credit"],
+                    "credit_formatted": models.fmt_amount(a["credit"]) if a["credit"] else "",
+                }
+                for a in accounts
+            ],
+            "total_debit_cents": total_dr,
+            "total_debit_formatted": models.fmt_amount(total_dr),
+            "total_credit_cents": total_cr,
+            "total_credit_formatted": models.fmt_amount(total_cr),
+            "subledgers": [],
+        }
+    tb = models.get_control_trial_balance(as_of_date=as_of_date or None)
     return {
+        "mode": "control",
         "accounts": [
             {
                 "name": a["name"],
                 "description": a["description"],
                 "normal_balance": a["normal_balance"],
+                "report": a["report_name"],
+                "is_control": a["is_control"],
+                "schedule_label": a["schedule_label"],
+                "leaf_count": a["leaf_count"],
                 "debit_cents": a["debit"],
                 "debit_formatted": models.fmt_amount(a["debit"]) if a["debit"] else "",
                 "credit_cents": a["credit"],
                 "credit_formatted": models.fmt_amount(a["credit"]) if a["credit"] else "",
             }
-            for a in accounts
+            for a in tb["rows"]
         ],
-        "total_debit_cents": total_dr,
-        "total_debit_formatted": models.fmt_amount(total_dr),
-        "total_credit_cents": total_cr,
-        "total_credit_formatted": models.fmt_amount(total_cr),
+        "total_debit_cents": tb["total_dr"],
+        "total_debit_formatted": models.fmt_amount(tb["total_dr"]),
+        "total_credit_cents": tb["total_cr"],
+        "total_credit_formatted": models.fmt_amount(tb["total_cr"]),
+        "subledgers": [
+            {
+                "control_account": s["control_name"],
+                "control_description": s["control_desc"],
+                "statement": s["statement"],
+                "schedule": s["schedule_label"],
+                "description": s["schedule_desc"],
+                "net_cents": s["net_raw_cents"],
+                "net_formatted": models.fmt_amount(s["net_raw_cents"]),
+                "ties": s["ties"],
+                "accounts": [
+                    {
+                        "name": la["name"],
+                        "description": la["description"],
+                        "debit_cents": la["debit"],
+                        "credit_cents": la["credit"],
+                    }
+                    for la in s["rows"]
+                ],
+            }
+            for s in tb["subledgers"]
+        ],
     }
 
 
@@ -1334,9 +1388,11 @@ def post_batch(db_path: str, entries: list[dict], dry_run: bool = False) -> dict
     Use this instead of calling post_transaction in a loop.
 
     entries: [{"date": "2025-03-01", "reference": "R1", "description": "Rent",
-               "lines": [{"account": "EX.RENT", "cents": 150000},
+               "lines": [{"account": "EX.RENT", "cents": 150000, "tax": "G5"},
                          {"account": "BANK.CHQ", "cents": -150000}]}, ...]
-    cents are whole cents, + debit / - credit. Every entry must balance and pass
+    cents are whole cents, + debit / - credit. Optional "tax" on any line splits
+    its gross cents via models.tax_split (to paid_account on purchase accounts,
+    collected_account on revenue accounts). Every entry must balance and pass
     the same rules as post_transaction (lock, ceiling, no total accounts). One
     bad entry refuses them all, naming it; nothing is posted. dry_run = check
     everything, post nothing. delete_import_batch removes the batch whole.
@@ -2092,8 +2148,9 @@ def import_ofx(db_path: str, ofx_path: str, bank_account: str, expect: str = "",
 def import_gl(db_path: str, csv_path: str, bank_account: str, expect: str = "",
               no_expect: bool = False, as_of: str = "", dry_run: bool = False) -> dict:
     """Import a pre-categorized general ledger CSV: Date, Description, Amount,
-    CrossAccount. No rules: each row names its other side, which must already
-    exist. For converting from another system (QuickBooks GL, Sage, etc.).
+    CrossAccount[, TaxCode]. No rules: each row names its other side, which must
+    already exist. Optional 5th column TaxCode splits gross via models.tax_split.
+    For converting from another system (QuickBooks GL, Sage, etc.).
     Positive = debit to the primary account. expect is optional here.
     """
     return _import_file(db_path, csv_path, bank_account, 'gl', expect, no_expect,
@@ -2112,7 +2169,8 @@ def recode_transaction(db_path: str, txn_id: int, from_account: str, to_account:
     is a total.
 
     tax_code: treat the line as gross and split out the tax (as reclass does).
-    Refused if the transaction already has a line on that tax account.
+    Works on the SAME account (`from_account == to_account`) to split tax in
+    place. Refused if the transaction already has a line on that tax account.
     """
     _init(db_path)
     return models.recode_transaction(txn_id, from_account, to_account, tax_code)
@@ -2537,21 +2595,21 @@ def export_report_pdf(db_path: str, report_name: str, output_path: str,
 def export_gl_pdf(db_path: str, output_path: str,
                   date_from: str = "", date_to: str = "",
                   dr_cr_filter: str = "all") -> dict:
-    """Export the full General Ledger to PDF."""
+    """Export the full General Ledger to PDF (BS -> TRX -> IS with in-place
+    Subledger Control summaries and automatic trailing Subledger GL Schedules)."""
     import pdf_reports
 
     _init(db_path)
     resolved = _check_path(output_path, "output_path")
     company = models.get_meta("company_name", "My Books")
 
-    accounts = (pdf_reports._get_report_account_order("BS")
-                + pdf_reports._get_report_account_order("IS"))
-    bs_ids = pdf_reports._get_bs_account_ids()
+    accounts, subledgers, bs_ids = pdf_reports.build_gl_plan()
 
     df = _normalize_date(date_from) if date_from else ""
     dt = _normalize_date(date_to) if date_to else ""
 
-    pdf_bytes = pdf_reports.gl_pdf(company, accounts, bs_ids, df, dt, dr_cr_filter)
+    pdf_bytes = pdf_reports.gl_pdf(company, accounts, bs_ids, df, dt, dr_cr_filter,
+                                   subledgers=subledgers)
     os.makedirs(os.path.dirname(resolved) or ".", exist_ok=True)
     with open(resolved, "wb") as f:
         f.write(pdf_bytes)
@@ -2560,6 +2618,7 @@ def export_gl_pdf(db_path: str, output_path: str,
         "output_path": resolved,
         "bytes": len(pdf_bytes),
         "accounts": len(accounts),
+        "subledgers": [s["schedule_label"] for s in subledgers],
     }
 
 

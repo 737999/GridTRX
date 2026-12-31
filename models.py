@@ -31,19 +31,22 @@ GIFI_CODES = _gifi.CODES
 # file's shape alone.
 #   0  unstamped: legacy books
 #   1  current stamped format
-GRID_RELEASE = 200
+GRID_RELEASE = 204
 BOOK_FORMAT = 1
 
 DB_PATH = None
+_READ_ONLY = False      # v202: open_readonly() — zero writes, no lock file, mode=ro
 _wal_set = set()        # db paths already switched to WAL this process (WAL is persistent on the file)
 _balances_cache = {}    # {'gen':, 'path':, 'by_args': {(from,to,side): {acct_id: cents}}}
 BALANCE_CACHE_MAX = 24  # statement columns per book; plenty, and bounded
 def get_db_path(): return DB_PATH
+def is_read_only(): return _READ_ONLY
 def set_db_path(path):
-    global DB_PATH
+    global DB_PATH, _READ_ONLY
     if not path:
         release_books_lock()   # closing the books frees the single-instance lock
     DB_PATH = path
+    _READ_ONLY = False
     # Any open/close/switch drops the generation mirror: while the books were
     # closed another process may have written them (the lock only guards the
     # OPEN books), so the counters must be re-read from the file.
@@ -57,8 +60,30 @@ def set_db_path(path):
     if path:
         _wal_set.discard(path)
 
+def _ro_uri(path):
+    """v203: SQLite URI for strict read-only access.
+    When neither -wal nor .lock exists beside the file, adds immutable=1 so
+    SQLite leaves ZERO sidecar (-wal/-shm) files even on WAL-mode books
+    (critical for uploaded evidence files). When a live writer or -wal file
+    exists, uses mode=ro so live WAL frames are read accurately."""
+    from urllib.parse import quote
+    abspath = os.path.abspath(os.path.expanduser(path))
+    q = quote(abspath, safe='/')
+    if not os.path.exists(abspath + '-wal') and not os.path.exists(abspath + '.lock'):
+        return f"file:{q}?mode=ro&immutable=1"
+    return f"file:{q}?mode=ro"
+
 @contextmanager
 def get_db():
+    if _READ_ONLY:
+        conn = sqlite3.connect(_ro_uri(DB_PATH), uri=True)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            yield conn
+        finally:
+            conn.close()
+        return
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
     # WAL mode is persistent on the db FILE — setting it once per process is enough.
@@ -192,6 +217,8 @@ def init_db(path, force_lock=False):
         _ensure_data_gens()
         migrate_re_computed()   # Perpetual RE rewire; idempotent, no-op once clean / on a fresh db.
                                 # Lives here so MCP/CLI/Flask all see the SAME migrated structure.
+        with get_db() as db:
+            pack_report_item_slots(db)  # v201: repack any sparse total_to_2..6 gaps (no-op when packed)
         ensure_engagement_folders()   # Engagement File root (+ standard sections on fresh files)
         drop_empty_duplicate_reports()  # v173: the empty 2nd AJE/TRX that `new` used to make
         ensure_trx_layout()           # TRX head: heading, TRX.OPEN, RE.OB — forced, self-healing
@@ -211,6 +238,73 @@ def init_db(path, force_lock=False):
                 f"network mount (SMB/gvfs), open the books on the machine where the folder is "
                 f"LOCAL — SQLite locking is not reliable over network shares.")
         raise
+
+def open_readonly(path):
+    """v202: open an existing books.db strictly READ-ONLY (SQLite mode=ro).
+    Takes NO .lock file, takes NO snapshot, runs NO migrations, creates NO
+    -wal/-shm, and writes ZERO bytes — so an agent can inspect a book even
+    while another process holds the write lock. Still enforces the integrity
+    and BOOK_FORMAT gates."""
+    global DB_PATH, _READ_ONLY
+    path = os.path.abspath(os.path.expanduser(path))
+    if not os.path.exists(path):
+        raise ValueError(f"Books file not found: '{path}'")
+    if DB_PATH and DB_PATH != path:
+        set_db_path(None)
+    # Check readability, quick_check, and BOOK_FORMAT without touching disk
+    try:
+        conn = sqlite3.connect(_ro_uri(path), uri=True)
+        try:
+            ok = conn.execute("PRAGMA quick_check").fetchone()[0]
+            fmt = conn.execute("PRAGMA user_version").fetchone()[0]
+            row = conn.execute("SELECT value FROM meta WHERE key='grid_release'").fetchone()
+            made_by = int(row[0]) if row and str(row[0]).isdigit() else 0
+        finally:
+            conn.close()
+    except sqlite3.DatabaseError as e:
+        raise ValueError(f"'{os.path.basename(path)}' cannot be opened read-only: {e}")
+    if ok != 'ok':
+        raise ValueError(f"'{os.path.basename(path)}' FAILED its integrity check: {ok}.")
+    if fmt > BOOK_FORMAT:
+        raise ValueError(
+            f"'{os.path.basename(path)}' was last worked by a NEWER GridTRX "
+            f"(release {made_by or '?'}, book format {fmt}). This program is "
+            f"GridTRX release {GRID_RELEASE} (book format {BOOK_FORMAT}). Nothing was written."
+        )
+    set_db_path(path)
+    _READ_ONLY = True
+    return path
+
+
+def snapshot_to(src_path, dst_path):
+    """v203: online, zero-sidecar copy of a books.db to dst_path via SQLite's
+    backup() API. Captures live WAL frames safely without taking the books lock
+    or mutating src_path, and leaves zero -wal/-shm sidecars on idle files."""
+    src_path = os.path.abspath(os.path.expanduser(src_path))
+    dst_path = os.path.abspath(os.path.expanduser(dst_path))
+    if not os.path.exists(src_path):
+        raise ValueError(f"Books file not found: '{src_path}'")
+    if os.path.getsize(src_path) == 0:
+        raise ValueError(f"'{os.path.basename(src_path)}' is EMPTY (0 bytes).")
+    os.makedirs(os.path.dirname(dst_path), exist_ok=True)
+    try:
+        src = sqlite3.connect(_ro_uri(src_path), uri=True)
+        try:
+            dst = sqlite3.connect(dst_path)
+            try:
+                src.backup(dst)
+            finally:
+                dst.close()
+        finally:
+            src.close()
+    except sqlite3.DatabaseError as e:
+        if os.path.exists(dst_path):
+            try:
+                os.remove(dst_path)
+            except OSError:
+                pass
+        raise ValueError(f"'{os.path.basename(src_path)}' could not be snapshotted: {e}")
+    return dst_path
 
 # ─── Optional pinned dependency check ────────────────────────────────
 LOCK_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)),
@@ -803,8 +897,12 @@ def _ensure_data_gens():
     seconds of dead time per click). Position-only moves deliberately bump
     NEITHER: an UPDATE that only sets position/indent/description is furniture."""
     with get_db() as db:
-        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('balance_gen','0')")
-        db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('chain_gen','0')")
+        existing_gens = {r[0] for r in db.execute(
+            "SELECT key FROM meta WHERE key IN ('balance_gen','chain_gen')").fetchall()}
+        if 'balance_gen' not in existing_gens:
+            db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('balance_gen','0')")
+        if 'chain_gen' not in existing_gens:
+            db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES('chain_gen','0')")
         bump_b = ("UPDATE meta SET value = CAST(value AS INTEGER) + 1 "
                   "WHERE key='balance_gen';")
         bump_c = ("UPDATE meta SET value = CAST(value AS INTEGER) + 1 "
@@ -2381,7 +2479,9 @@ def move_report_item(item_id, direction):
         return True
 
 def update_report_item(item_id, **kwargs):
-    """Update any fields on a report item. Pass field=value pairs."""
+    """Update any fields on a report item. Pass field=value pairs.
+    v201: when any total_to_1..6 slot is written, repack non-empty targets into
+    slot 1 up so no blank gap sits before a populated slot."""
     allowed = {'description','indent','total_to_1','total_to_2','total_to_3',
                'total_to_4','total_to_5','total_to_6','sep_style','position','item_type'}
     fields = {k: v for k, v in kwargs.items() if k in allowed}
@@ -2391,6 +2491,18 @@ def update_report_item(item_id, **kwargs):
         sets = ', '.join(f'{k}=?' for k in fields)
         vals = list(fields.values()) + [item_id]
         db.execute(f"UPDATE report_items SET {sets} WHERE id=?", vals)
+        if any(k in SLOTS for k in fields):
+            row = db.execute("SELECT total_to_1,total_to_2,total_to_3,total_to_4,total_to_5,total_to_6 "
+                             "FROM report_items WHERE id=?", (item_id,)).fetchone()
+            if row:
+                raw = [(row[s] or '').strip() for s in SLOTS]
+                packed = []
+                for v in raw:
+                    if v and v not in packed:
+                        packed.append(v)
+                packed += [''] * (6 - len(packed))
+                if packed != raw:
+                    _set_slots(db, item_id, packed)
 
 def delete_report_item(item_id):
     """Delete a report item. Refuses if it's a total account that other items reference."""
@@ -2541,7 +2653,8 @@ def _plan_placement(db, report_name, account_name, after_account='', total_to=''
                              f"nothing to place it after.")
         position = nb['position'] + 5
         if not total_to:
-            total_to = nb['total_to_1'] or ''
+            # v201: read the FIRST non-blank total-to slot (not only total_to_1)
+            total_to = next(((nb[s] or '').strip() for s in SLOTS if (nb[s] or '').strip()), '')
             if not total_to:
                 raise ValueError(
                     f"{nb['acct_name'] or 'That line'} rolls into no total on {rpt['name']}, so "
@@ -3009,9 +3122,37 @@ def _slots(item):
 def _set_slots(db, item_id, names):
     """Write a line's totals back packed into slot 1 up: slot 1 stays the line's
     own chain for every door that reads it."""
-    names = list(names)[:6] + [''] * (6 - len(names))
+    packed = []
+    for n in names:
+        v = (n or '').strip()
+        if v and v not in packed:
+            packed.append(v)
+    packed = packed[:6] + [''] * (6 - len(packed[:6]))
     db.execute("UPDATE report_items SET " + ', '.join(f"{s}=?" for s in SLOTS)
-               + " WHERE id=?", (*names, item_id))
+               + " WHERE id=?", (*packed, item_id))
+
+
+def pack_report_item_slots(db):
+    """v201: repack any report_items row whose total_to_1..6 has a blank gap
+    before a populated slot (e.g. NETINC/DIVPAID with total_to_1='' and
+    total_to_2='RE'). Conditional: writes ZERO rows when already packed."""
+    fixed = 0
+    rows = db.execute(
+        "SELECT id, total_to_1, total_to_2, total_to_3, total_to_4, total_to_5, total_to_6 "
+        "FROM report_items WHERE COALESCE(total_to_2,'')!='' OR COALESCE(total_to_3,'')!='' "
+        "OR COALESCE(total_to_4,'')!='' OR COALESCE(total_to_5,'')!='' OR COALESCE(total_to_6,'')!=''"
+    ).fetchall()
+    for r in rows:
+        raw = [(r[s] or '').strip() for s in SLOTS]
+        packed = []
+        for v in raw:
+            if v and v not in packed:
+                packed.append(v)
+        packed = packed[:6] + [''] * (6 - len(packed[:6]))
+        if packed != raw:
+            _set_slots(db, r['id'], packed)
+            fixed += 1
+    return fixed
 
 def _flows(items, live):
     """Which posting accounts with entries reach each account, by how many
@@ -3763,7 +3904,28 @@ def post_entries(entries, dry_run=False):
             if not isinstance(cents, int) or isinstance(cents, bool):
                 problems.append(f"entry {i} line {j}: cents must be a whole number of cents, got {cents!r}")
                 bad = True; continue
-            lines.append((acct['id'], cents, str(ln.get('description') or e.get('description') or '')))
+            line_desc = str(ln.get('description') or e.get('description') or '')
+            tax_code = str(ln.get('tax') or ln.get('tax_code') or '').strip()
+            if tax_code:
+                tc = get_tax_code(tax_code)
+                if not tc:
+                    problems.append(f"entry {i} line {j}: tax code '{tax_code}' not found")
+                    bad = True; continue
+                sp = tax_split(cents, tc, _tax_side_for_account(acct, cents))
+                if sp and sp['tax']:
+                    tacct = by_name.get(sp['tax_account'].upper())
+                    if not tacct:
+                        problems.append(f"entry {i} line {j}: tax account '{sp['tax_account']}' not found")
+                        bad = True; continue
+                    sign = 1 if cents > 0 else -1
+                    tax_signed = sp['tax'] * sign
+                    net_signed = cents - tax_signed
+                    lines.append((acct['id'], net_signed, line_desc))
+                    lines.append((tacct['id'], tax_signed, f"{tc['id']} on {line_desc[:30]}"))
+                else:
+                    lines.append((acct['id'], cents, line_desc))
+            else:
+                lines.append((acct['id'], cents, line_desc))
         if bad:
             continue
         txns.append((d, str(e.get('reference') or ''), str(e.get('description') or ''), lines))
@@ -4020,20 +4182,25 @@ def ensure_aje_layout():
             db.execute("DELETE FROM report_items WHERE id=?", (extra['id'],))
         pinned = set()
         if hits:
-            db.execute("UPDATE report_items SET position=?, description=?, indent=0 WHERE id=?",
-                       (AJE_PINNED_POS['heading'], AJE_HEADING, hits[0]['id']))
-            pinned.add(hits[0]['id'])
+            h0 = hits[0]
+            if (h0['position'] != AJE_PINNED_POS['heading']
+                    or (h0['description'] or '') != AJE_HEADING
+                    or (h0['indent'] or 0) != 0):
+                db.execute("UPDATE report_items SET position=?, description=?, indent=0 WHERE id=?",
+                           (AJE_PINNED_POS['heading'], AJE_HEADING, h0['id']))
+            pinned.add(h0['id'])
         else:
             cur = db.execute("INSERT INTO report_items(report_id, position, item_type, description, indent) "
                              "VALUES(?,?,'label',?,0)", (rpt['id'], AJE_PINNED_POS['heading'], AJE_HEADING))
             pinned.add(cur.lastrowid)
 
         pos = AJE_BODY_START
-        for it in db.execute("SELECT id FROM report_items WHERE report_id=? ORDER BY position, id",
+        for it in db.execute("SELECT id, position FROM report_items WHERE report_id=? ORDER BY position, id",
                              (rpt['id'],)).fetchall():
             if it['id'] in pinned:
                 continue
-            db.execute("UPDATE report_items SET position=? WHERE id=?", (pos, it['id']))
+            if it['position'] != pos:
+                db.execute("UPDATE report_items SET position=? WHERE id=?", (pos, it['id']))
             pos += 10
 
 def aje_journals():
@@ -4393,7 +4560,8 @@ def ensure_trx_layout():
                 db.execute("INSERT INTO accounts(name, description, normal_balance, account_type, system) "
                            "VALUES(?,?,?,'posting',1)", (name, desc, bal))
             else:
-                db.execute("UPDATE accounts SET description=?, system=1 WHERE id=?", (desc, row['id']))
+                if (row['description'] or '') != desc or (row['system'] or 0) != 1:
+                    db.execute("UPDATE accounts SET description=?, system=1 WHERE id=?", (desc, row['id']))
         conv = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE", (CONVERSION_ACCT,)).fetchone()
         reob = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE", (OPENING_RE_ACCT,)).fetchone()
 
@@ -4419,8 +4587,11 @@ def ensure_trx_layout():
 
         head = pinned_row('heading')
         if head:
-            db.execute("UPDATE report_items SET position=?, description=?, indent=0 WHERE id=?",
-                       (TRX_PINNED_POS['heading'], TRX_HEADING, head['id']))
+            if (head['position'] != TRX_PINNED_POS['heading']
+                    or (head['description'] or '') != TRX_HEADING
+                    or (head['indent'] or 0) != 0):
+                db.execute("UPDATE report_items SET position=?, description=?, indent=0 WHERE id=?",
+                           (TRX_PINNED_POS['heading'], TRX_HEADING, head['id']))
             pinned_ids.add(head['id'])
         else:
             cur = db.execute("INSERT INTO report_items(report_id, position, item_type, description, indent) "
@@ -4434,8 +4605,10 @@ def ensure_trx_layout():
             # to zero when a conversion is complete, which is the whole point.
             tt = 'RE' if acct['name'].upper() == OPENING_RE_ACCT else ''
             if row:
-                db.execute("UPDATE report_items SET position=?, description=?, indent=1, total_to_1=? "
-                           "WHERE id=?", (pos, desc, tt, row['id']))
+                if (row['position'] != pos or (row['description'] or '') != desc
+                        or (row['indent'] or 0) != 1 or (row['total_to_1'] or '') != tt):
+                    db.execute("UPDATE report_items SET position=?, description=?, indent=1, total_to_1=? "
+                               "WHERE id=?", (pos, desc, tt, row['id']))
                 pinned_ids.add(row['id'])
             else:
                 cur = db.execute("INSERT INTO report_items(report_id, position, item_type, account_id, "
@@ -4445,11 +4618,12 @@ def ensure_trx_layout():
 
         # Everything else keeps its relative order and sits below the head.
         pos = TRX_BODY_START
-        for it in db.execute("SELECT id FROM report_items WHERE report_id=? ORDER BY position, id",
+        for it in db.execute("SELECT id, position FROM report_items WHERE report_id=? ORDER BY position, id",
                              (trx['id'],)).fetchall():
             if it['id'] in pinned_ids:
                 continue
-            db.execute("UPDATE report_items SET position=? WHERE id=?", (pos, it['id']))
+            if it['position'] != pos:
+                db.execute("UPDATE report_items SET position=? WHERE id=?", (pos, it['id']))
             pos += 10
 
     # A one-time nudge about what the body is FOR. Seeded once and remembered, so
@@ -4899,7 +5073,7 @@ def recode_transaction(txn_id, from_account, to_account, tax_code=''):
                             (tax_code.strip(),)).fetchone()
             if not tc:
                 raise ValueError(f"Tax code not found: '{tax_code}'")
-            sp = tax_split(line['amount'], tc, 'paid' if line['amount'] > 0 else 'collected')
+            sp = tax_split(line['amount'], tc, _tax_side_for_account(dst, line['amount']))
             if sp:
                 tname = sp['tax_account']
                 tacct = db.execute("SELECT * FROM accounts WHERE name=? COLLATE NOCASE",
@@ -4913,6 +5087,8 @@ def recode_transaction(txn_id, from_account, to_account, tax_code=''):
                 tax_cents = sp['tax']
                 sign = 1 if line['amount'] > 0 else -1
                 tax = (tacct, tax_cents * sign, line['amount'] - tax_cents * sign, tc['id'])
+            elif dst['id'] == src['id']:
+                raise ValueError(f"Tax code '{tc['id']}' has 0% rate and from/to are the same account — nothing to change.")
         if tax:
             db.execute("UPDATE lines SET account_id=?, amount=? WHERE id=?",
                        (dst['id'], tax[2], line['id']))
@@ -5480,8 +5656,11 @@ def ensure_engagement_folders():
                            (n, rid, i))
         else:
             rid = root['id']
-        db.execute("UPDATE workpapers SET folder_id=? WHERE folder_id IS NULL OR folder_id=0 "
-                   "OR folder_id NOT IN (SELECT id FROM wp_folders)", (rid,))
+        orphan = db.execute("SELECT 1 FROM workpapers WHERE folder_id IS NULL OR folder_id=0 "
+                            "OR folder_id NOT IN (SELECT id FROM wp_folders) LIMIT 1").fetchone()
+        if orphan:
+            db.execute("UPDATE workpapers SET folder_id=? WHERE folder_id IS NULL OR folder_id=0 "
+                       "OR folder_id NOT IN (SELECT id FROM wp_folders)", (rid,))
         return rid
 
 def wp_root_id():
@@ -6422,15 +6601,15 @@ def _migrate_re_body(RE_SCAFFOLD):
             return False
 
         def repoint(account_id, old, new):
-            """Replace total-to target `old` with `new` ('' drops it) in every slot."""
+            """Replace total-to target `old` with `new` ('' drops it) in every slot,
+            and pack non-empty targets from slot 1 up (v201)."""
             for r in db.execute("SELECT id,total_to_1,total_to_2,total_to_3,total_to_4,total_to_5,total_to_6 "
                                 "FROM report_items WHERE account_id=?", (account_id,)).fetchall():
                 vals = [r['total_to_1'], r['total_to_2'], r['total_to_3'],
                         r['total_to_4'], r['total_to_5'], r['total_to_6']]
                 if old in vals:
                     vals = [new if v == old else v for v in vals]
-                    db.execute("UPDATE report_items SET total_to_1=?,total_to_2=?,total_to_3=?,"
-                               "total_to_4=?,total_to_5=?,total_to_6=? WHERE id=?", (*vals, r['id']))
+                    _set_slots(db, r['id'], vals)
 
         def ensure_susp():
             s = acct('EX.SUSP')
@@ -6556,7 +6735,317 @@ def _migrate_re_body(RE_SCAFFOLD):
         return True
 
 
-# ─── Trial Balance ────────────────────────────────────────────────
+# ─── Trial Balance & Subledger Control Graph ─────────────────────
+def get_subledger_controls():
+    """v204: Discover every BS/IS control total account whose entire feeder tree
+    lives on off-statement subledger report(s) (e.g. AR -> ARDET -> AR.DET on BS,
+    AP.SUB -> APDET -> AP.DET on BS, or any custom WIP/INV/SHL subledger).
+
+    Pure graph walk over report_items.total_to_1..6 — zero schema flags needed.
+    Excludes statement subtotals (TOTBANK, CA, AR.TOT, NI, RE, etc.) that
+    aggregate lines already sitting on BS, IS, or TRX. Guarantees no leaf
+    posting account is claimed by more than one control."""
+    with get_db() as db:
+        reports = {r['id']: dict(r) for r in db.execute(
+            "SELECT id, name, description, sort_order FROM reports").fetchall()}
+        accts = {a['id']: dict(a) for a in db.execute(
+            "SELECT id, name, description, account_number, normal_balance, account_type, computed "
+            "FROM accounts").fetchall()}
+        items = db.execute("""
+            SELECT ri.id, ri.report_id, ri.position, ri.account_id,
+                   ri.total_to_1, ri.total_to_2, ri.total_to_3,
+                   ri.total_to_4, ri.total_to_5, ri.total_to_6,
+                   r.name AS report_name, r.description AS report_desc, r.sort_order AS report_sort
+            FROM report_items ri
+            JOIN reports r ON r.id = ri.report_id
+            WHERE ri.account_id IS NOT NULL
+            ORDER BY r.sort_order, r.id, ri.position, ri.id
+        """).fetchall()
+
+    # Reverse total_to map: TARGET_NAME -> list of feeder item rows
+    feeders = {}
+    stmt_items = {'BS': [], 'IS': []}
+    for it in items:
+        rname = (it['report_name'] or '').upper()
+        if rname in stmt_items:
+            stmt_items[rname].append(it)
+        for slot in ('total_to_1', 'total_to_2', 'total_to_3',
+                     'total_to_4', 'total_to_5', 'total_to_6'):
+            tgt = (it[slot] or '').strip().upper()
+            if tgt:
+                feeders.setdefault(tgt, []).append(it)
+
+    controls = []
+    claimed_leaf_ids = set()
+    seen_control_ids = set()
+
+    for stmt_name in ('BS', 'IS'):
+        for it in stmt_items[stmt_name]:
+            aid = it['account_id']
+            if aid in seen_control_ids:
+                continue
+            acct = accts.get(aid)
+            if not acct or acct['account_type'] != 'total':
+                continue
+            if (acct.get('computed') or '').strip():
+                continue
+            cname_u = (acct['name'] or '').upper()
+            if cname_u == 'RE':
+                continue
+
+            # Walk feeder graph backwards from cname_u
+            stack = [cname_u]
+            visited_targets = {cname_u}
+            valid_subledger = True
+            leaf_map = {}   # aid -> (sort_key, leaf_dict)
+            sub_reports = []  # ordered distinct (rid, rname, rdesc)
+            seen_rids = set()
+
+            while stack and valid_subledger:
+                tgt = stack.pop()
+                for fit in feeders.get(tgt, []):
+                    frname = (fit['report_name'] or '').upper()
+                    if frname in ('BS', 'IS', 'TRX'):
+                        valid_subledger = False
+                        break
+                    faid = fit['account_id']
+                    facct = accts.get(faid)
+                    if not facct:
+                        continue
+                    if fit['report_id'] not in seen_rids:
+                        seen_rids.add(fit['report_id'])
+                        sub_reports.append((fit['report_id'], fit['report_name'], fit['report_desc'] or ''))
+                    if facct['account_type'] == 'posting':
+                        skey = (fit['report_sort'] or 0, fit['report_id'], fit['position'] or 0, fit['id'])
+                        if faid not in leaf_map or skey < leaf_map[faid][0]:
+                            leaf_map[faid] = (skey, {
+                                'id': facct['id'],
+                                'name': facct['name'],
+                                'description': facct['description'] or '',
+                                'account_number': facct['account_number'] or '',
+                                'normal_balance': facct['normal_balance'] or 'D',
+                                'report_name': fit['report_name'],
+                                'report_id': fit['report_id'],
+                            })
+                    elif facct['account_type'] == 'total':
+                        fn_u = (facct['name'] or '').upper()
+                        if fn_u not in visited_targets:
+                            visited_targets.add(fn_u)
+                            stack.append(fn_u)
+
+            if not valid_subledger or not leaf_map:
+                continue
+            # Refuse to double-claim a leaf posting account across two controls
+            if any(lid in claimed_leaf_ids for lid in leaf_map):
+                continue
+
+            seen_control_ids.add(aid)
+            claimed_leaf_ids.update(leaf_map.keys())
+            ordered_leaves = [v[1] for v in sorted(leaf_map.values(), key=lambda x: x[0])]
+            primary_rid, primary_rname, primary_rdesc = sub_reports[0]
+            controls.append({
+                'control_id': acct['id'],
+                'control_name': acct['name'],
+                'control_desc': acct['description'] or '',
+                'control_number': acct['account_number'] or '',
+                'normal_balance': acct['normal_balance'] or 'D',
+                'statement': stmt_name,
+                'subledger_report_id': primary_rid,
+                'subledger_reports': [sr[1] for sr in sub_reports],
+                'schedule_label': primary_rname,
+                'schedule_desc': primary_rdesc,
+                'leaf_accounts': ordered_leaves,
+            })
+
+    return controls
+
+
+def get_control_trial_balance(as_of_date=None):
+    """v204: Statement-ordered Control Trial Balance + attached Subledger Summary
+    Schedules.
+
+    Lists BS accounts -> RE.OB -> IS accounts in statement order, collapsing each
+    off-statement subledger (AR, AP.SUB, WIP, etc.) into its single BS/IS control
+    line with a matching Subledger Summary Schedule that foots to the control line.
+    Any remaining non-zero posting accounts not on BS/IS/subledger appear in an
+    explicit UNPLACED section so total_dr == total_cr ALWAYS holds."""
+    controls = get_subledger_controls()
+    ctrl_by_id = {c['control_id']: c for c in controls}
+    claimed_leaf_ids = {la['id'] for c in controls for la in c['leaf_accounts']}
+
+    with get_db() as db:
+        accts = {a['id']: dict(a) for a in db.execute("SELECT * FROM accounts").fetchall()}
+        report_map = {}
+        for row in db.execute("""
+            SELECT ri.account_id, GROUP_CONCAT(DISTINCT r.name) AS report_names
+            FROM report_items ri JOIN reports r ON ri.report_id = r.id
+            WHERE ri.account_id IS NOT NULL
+            GROUP BY ri.account_id""").fetchall():
+            report_map[row['account_id']] = row['report_names']
+
+        stmt_items = {}
+        for rname in ('BS', 'IS', 'TRX'):
+            stmt_items[rname] = db.execute("""
+                SELECT ri.account_id, ri.position
+                FROM report_items ri JOIN reports r ON r.id = ri.report_id
+                WHERE UPPER(r.name) = ? AND ri.account_id IS NOT NULL
+                ORDER BY ri.position, ri.id
+            """, (rname,)).fetchall()
+
+    rows = []
+    subledgers = []
+    emitted_ids = set()
+    total_dr = 0
+    total_cr = 0
+
+    def _emit_posting(acct, section, rpt_label=None):
+        nonlocal total_dr, total_cr
+        aid = acct['id']
+        if aid in emitted_ids or aid in claimed_leaf_ids:
+            return
+        emitted_ids.add(aid)
+        raw = get_account_balance(aid, date_to=as_of_date)
+        if raw == 0:
+            return
+        nb = acct['normal_balance'] or 'D'
+        sign = 1 if nb == 'D' else -1
+        bal = raw * sign
+        dr = raw if raw > 0 else 0
+        cr = -raw if raw < 0 else 0
+        total_dr += dr
+        total_cr += cr
+        rows.append({
+            'id': aid,
+            'name': acct['name'],
+            'description': acct['description'] or '',
+            'normal_balance': nb,
+            'account_number': acct['account_number'] or '',
+            'raw_cents': raw,
+            'balance': bal,
+            'debit': dr,
+            'credit': cr,
+            'report_name': rpt_label if rpt_label is not None else report_map.get(aid, ''),
+            'section': section,
+            'is_control': False,
+            'schedule_label': '',
+            'subledger_report_id': None,
+            'leaf_count': 0,
+        })
+
+    def _emit_control(ctrl):
+        nonlocal total_dr, total_cr
+        cid = ctrl['control_id']
+        if cid in emitted_ids:
+            return
+        emitted_ids.add(cid)
+        leaf_rows = []
+        net_raw = 0
+        sub_dr = 0
+        sub_cr = 0
+        for la in ctrl['leaf_accounts']:
+            lraw = get_account_balance(la['id'], date_to=as_of_date)
+            if lraw == 0:
+                continue
+            net_raw += lraw
+            ldr = lraw if lraw > 0 else 0
+            lcr = -lraw if lraw < 0 else 0
+            sub_dr += ldr
+            sub_cr += lcr
+            lnb = la['normal_balance'] or 'D'
+            leaf_rows.append({
+                'id': la['id'],
+                'name': la['name'],
+                'description': la['description'] or '',
+                'account_number': la['account_number'] or '',
+                'normal_balance': lnb,
+                'raw_cents': lraw,
+                'balance': lraw * (1 if lnb == 'D' else -1),
+                'debit': ldr,
+                'credit': lcr,
+                'report_name': la['report_name'],
+            })
+        if net_raw == 0 and not leaf_rows:
+            return
+        nb = ctrl['normal_balance'] or 'D'
+        dr = net_raw if net_raw > 0 else 0
+        cr = -net_raw if net_raw < 0 else 0
+        total_dr += dr
+        total_cr += cr
+        rows.append({
+            'id': cid,
+            'name': ctrl['control_name'],
+            'description': ctrl['control_desc'],
+            'normal_balance': nb,
+            'account_number': ctrl['control_number'],
+            'raw_cents': net_raw,
+            'balance': net_raw * (1 if nb == 'D' else -1),
+            'debit': dr,
+            'credit': cr,
+            'report_name': f"Subledger: {ctrl['schedule_label']}",
+            'section': ctrl['statement'],
+            'is_control': True,
+            'schedule_label': ctrl['schedule_label'],
+            'subledger_report_id': ctrl['subledger_report_id'],
+            'leaf_count': len(leaf_rows),
+        })
+        subledgers.append({
+            'control_id': cid,
+            'control_name': ctrl['control_name'],
+            'control_desc': ctrl['control_desc'],
+            'statement': ctrl['statement'],
+            'schedule_label': ctrl['schedule_label'],
+            'schedule_desc': ctrl['schedule_desc'],
+            'subledger_report_id': ctrl['subledger_report_id'],
+            'rows': leaf_rows,
+            'total_dr': sub_dr,
+            'total_cr': sub_cr,
+            'net_raw_cents': net_raw,
+            'control_debit': dr,
+            'control_credit': cr,
+            'ties': sum(r['raw_cents'] for r in leaf_rows) == net_raw,
+        })
+
+    # 1. Balance Sheet in statement order
+    for it in stmt_items['BS']:
+        aid = it['account_id']
+        if aid in ctrl_by_id:
+            _emit_control(ctrl_by_id[aid])
+        else:
+            a = accts.get(aid)
+            if a and a['account_type'] == 'posting':
+                _emit_posting(a, 'BS', 'BS')
+
+    # 2. Opening RE / TRX posting accounts (e.g. RE.OB) right after BS Equity
+    for it in stmt_items['TRX']:
+        a = accts.get(it['account_id'])
+        if a and a['account_type'] == 'posting':
+            _emit_posting(a, 'BS', 'TRX')
+
+    # 3. Income Statement in statement order
+    for it in stmt_items['IS']:
+        aid = it['account_id']
+        if aid in ctrl_by_id:
+            _emit_control(ctrl_by_id[aid])
+        else:
+            a = accts.get(aid)
+            if a and a['account_type'] == 'posting':
+                _emit_posting(a, 'IS', 'IS')
+
+    # 4. Any remaining non-zero posting accounts not on BS/IS/TRX/subledger
+    for a in sorted(accts.values(), key=lambda x: x['name']):
+        if a['account_type'] == 'posting':
+            _emit_posting(a, 'UNPLACED')
+
+    return {
+        'as_of': as_of_date or '',
+        'rows': rows,
+        'total_dr': total_dr,
+        'total_cr': total_cr,
+        'balanced': total_dr == total_cr,
+        'subledgers': subledgers,
+    }
+
+
 def get_trial_balance(as_of_date=None):
     with get_db() as db:
         accounts = db.execute("SELECT * FROM accounts WHERE account_type='posting' ORDER BY name").fetchall()
@@ -6620,6 +7109,26 @@ def get_tax_code(code_id):
     with get_db() as db:
         return db.execute("SELECT * FROM tax_codes WHERE id=? COLLATE NOCASE",
                           (str(code_id or '').strip(),)).fetchone()
+
+def _tax_side_for_account(acct, line_amount_cents):
+    """v201: decide 'paid' (ITC) vs 'collected' (sales tax) from the ACCOUNT's
+    nature, not only the row's sign. A refund on a debit-normal expense/asset
+    account is a purchase return (reverses ITC / paid_account), NOT a sale;
+    a credit note on a credit-normal revenue account reverses sales tax
+    (collected_account). Suspense / unknown falls back to sign."""
+    if acct:
+        name = (acct['name'] or '').upper()
+        desc = (acct['description'] or '').upper()
+        is_susp = (name == 'EX.SUSP' or '.SUSP' in name or name.startswith('SUSP')
+                   or any(w in (name + ' ' + desc) for w in SUSPENSE_WORDS))
+        if not is_susp:
+            nb = (acct['normal_balance'] or '').upper()
+            if nb == 'D':
+                return 'paid'
+            if nb == 'C':
+                return 'collected'
+    return 'paid' if line_amount_cents > 0 else 'collected'
+
 
 def tax_split(gross_cents, tax_code, side):
     """THE sales-tax split (v186). Every door splits GST/HST here, from the TAX
@@ -6821,8 +7330,11 @@ def apply_rules(description, amount_cents):
     
     if tax_id:
         tc = get_tax_code(tax_id)
-        # Money IN (revenue) = tax collected; money OUT (expense) = tax paid (ITC)
-        sp = tax_split(amount_cents, tc, 'collected' if amount_cents > 0 else 'paid') if tc else None
+        # v201: use the target account's nature so a purchase refund (credit to
+        # an expense/asset) reverses ITC (paid_account) instead of GST.OUT.
+        target_acct = get_account_by_name(acct_name)
+        side = _tax_side_for_account(target_acct, -amount_cents)
+        sp = tax_split(amount_cents, tc, side) if tc else None
         if sp:
             return acct_name, tax_id, {'net': sp['net'], 'tax': sp['tax'], 'tax_acct': sp['tax_account']}
     
@@ -7630,6 +8142,8 @@ def csv_bank_rows(rows_raw, gl=False):
             if not r['cross_account']:
                 problems.append({'row': row_num, 'reason': 'Missing cross-account'})
                 continue
+            if len(row) >= 5 and str(row[4]).strip():
+                r['tax_code'] = str(row[4]).strip()
         rows.append(r)
     return rows, problems, repairs
 
@@ -7701,7 +8215,17 @@ def plan_import(account_id, rows):
             if not target:
                 out['problems'].append({'row': rn, 'reason': f"Cross-account '{row['cross_account']}' not found"})
                 continue
+            tax_code = str(row.get('tax_code') or '').strip()
             tax_info = None
+            if tax_code:
+                tc = get_tax_code(tax_code)
+                if not tc:
+                    out['problems'].append({'row': rn, 'reason': f"Tax code '{tax_code}' not found"})
+                    continue
+                sp = tax_split(amt, tc, _tax_side_for_account(target, -amt))
+                if sp:
+                    tax_info = {'net': sp['net'], 'tax': sp['tax'], 'tax_acct': sp['tax_account']}
+                    tax_code = tc['id']
         else:
             matched, tax_code, tax_info = apply_rules(desc, amt)
             target = get_account_by_name(matched)
@@ -10179,6 +10703,8 @@ def create_demo_books(path, tax_preset='none'):
         ],
     )
     return path
+
+
 
 
 
